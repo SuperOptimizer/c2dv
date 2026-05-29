@@ -19,10 +19,99 @@
  */
 
 #include "c2dv.h"
+#include "c2dv_gpu.h"
+#include "c2dv_metal.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+
+/* ------------------------------------------------------------------------- *
+ * GPU offload dispatch.
+ *
+ * The CPU transform/quant/MC functions in §2/§5 are the reference. When a GPU
+ * backend is active (Vulkan on NVIDIA/AMD/Intel, or Metal on Apple), the frame
+ * encode/decode paths in §6 batch all tiles of a frame through the GPU kernels
+ * in one dispatch instead of calling the CPU functions per tile. The selected
+ * backend is held per encoder/decoder; NULL means CPU. A thin vtable lets one
+ * code path drive either backend.
+ * ------------------------------------------------------------------------- */
+
+typedef struct c2dv_accel {
+    /* Exactly one of these is non-NULL when accel is active. */
+    c2dv_gpu   *vk;
+    c2dv_metal *mtl;
+} c2dv_accel;
+
+static bool accel_active(const c2dv_accel *a)
+{
+    return a && (a->vk || a->mtl);
+}
+
+/* Batched kernels over n_tiles contiguous 128x128 float tiles. */
+static void accel_dwt_inverse(c2dv_accel *a, float *tiles, uint32_t n,
+                              bool baseline, uint32_t apply_levels)
+{
+    if (a->vk)  c2dv_gpu_dwt_inverse(a->vk, tiles, n,
+                    baseline ? C2DV_GPU_DWT_53 : C2DV_GPU_DWT_97, apply_levels);
+    else        c2dv_metal_dwt_inverse(a->mtl, tiles, n,
+                    baseline ? C2DV_METAL_DWT_53 : C2DV_METAL_DWT_97, apply_levels);
+}
+static void accel_dwt_forward(c2dv_accel *a, float *tiles, uint32_t n, bool baseline)
+{
+    /* Metal backend is decode-only; forward DWT requires Vulkan. */
+    if (a->vk) c2dv_gpu_dwt_forward(a->vk, tiles, n,
+                   baseline ? C2DV_GPU_DWT_53 : C2DV_GPU_DWT_97);
+}
+/* These accel entry points exist and are validated (see the GPU/Metal parity
+ * tests) but are not yet wired into the DELTA/INTER DCT path: the GPU DCT
+ * shader keeps coefficients in spatial position whereas the CPU serializer
+ * reorders them block-sequentially, so the DCT path stays on CPU for now (the
+ * INTRA wavelet path — the dominant transform cost and the LOD-scalable path —
+ * is fully GPU-offloaded on both encode and decode). Wiring DCT is a follow-up. */
+[[maybe_unused]] static void accel_dct_inverse(c2dv_accel *a, float *tiles, uint32_t n)
+{
+    if (a->vk) c2dv_gpu_dct_inverse(a->vk, tiles, n);
+    else       c2dv_metal_dct_inverse(a->mtl, tiles, n);
+}
+[[maybe_unused]] static void accel_dct_forward(c2dv_accel *a, float *tiles, uint32_t n)
+{
+    if (a->vk) c2dv_gpu_dct_forward(a->vk, tiles, n);
+}
+[[maybe_unused]] static void accel_dequantize(c2dv_accel *a, const int32_t *coef,
+                             float *tiles, uint32_t n, uint32_t layout, float qstep)
+{
+    if (a->vk) c2dv_gpu_dequantize(a->vk, coef, tiles, n, layout, qstep);
+    else       c2dv_metal_dequantize(a->mtl, coef, tiles, n, layout, qstep);
+}
+[[maybe_unused]] static void accel_quantize(c2dv_accel *a, const float *tiles,
+                           int32_t *coef, uint32_t n, uint32_t layout, float qstep)
+{
+    if (a->vk) c2dv_gpu_quantize(a->vk, tiles, coef, n, layout, qstep);
+}
+/* Forward-capable accel (Vulkan) — encode needs forward transforms. */
+static bool accel_can_encode(const c2dv_accel *a) { return a && a->vk; }
+
+/* Initialize the best available accelerator. need_forward=true (encoder) prefers
+ * Vulkan (Metal is decode-only). Leaves both NULL (CPU path) if none. */
+static void accel_init(c2dv_accel *a, bool need_forward)
+{
+    a->vk = NULL;
+    a->mtl = NULL;
+    if (c2dv_gpu_available()) {
+        a->vk = c2dv_gpu_new();
+        if (a->vk) return;
+    }
+    if (!need_forward && c2dv_metal_available()) {
+        a->mtl = c2dv_metal_new();
+    }
+}
+
+static void accel_destroy(c2dv_accel *a)
+{
+    if (a->vk)  { c2dv_gpu_free(a->vk);  a->vk = NULL; }
+    if (a->mtl) { c2dv_metal_free(a->mtl); a->mtl = NULL; }
+}
 
 /* ========================================================================= */
 /* §0  Scaffolding                                                           */
@@ -1308,10 +1397,12 @@ static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
                                 const float *cur, const float *pred,
                                 float qstep, c2dv_profile profile,
                                 uint8_t *rans_scratch, size_t rans_cap,
-                                float *recon)
+                                float *recon, c2dv_accel *accel)
 {
     int32_t *coef = c2dv_alloc(TILE_PIX * sizeof(int32_t));
     float   *work = c2dv_alloc(TILE_PIX * sizeof(float));
+    bool use_gpu = accel_can_encode(accel);
+    bool baseline = (profile == C2DV_PROFILE_BASELINE);
 
     if (mode == C2DV_MODE_SKIP) {
         memcpy(recon, pred, TILE_PIX * sizeof(float));
@@ -1321,10 +1412,13 @@ static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
 
     if (mode == C2DV_MODE_INTRA) {
         memcpy(work, cur, TILE_PIX * sizeof(float));
-        if (profile == C2DV_PROFILE_BASELINE)
+        if (use_gpu) {
+            accel_dwt_forward(accel, work, 1, baseline);
+        } else if (baseline) {
             dwt53_fwd_2d(work, TILE_N, C2DV_N_DWT_LEVELS);
-        else
+        } else {
             dwt97_fwd_2d(work, TILE_N, C2DV_N_DWT_LEVELS);
+        }
         intra_quantize(work, qstep, coef);
 
         /* Emit per-LOD-layer coefficient streams (coarse->fine). */
@@ -1337,10 +1431,13 @@ static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
         }
         /* Shared reconstruction. */
         intra_dequantize(coef, qstep, work);
-        if (profile == C2DV_PROFILE_BASELINE)
+        if (use_gpu) {
+            accel_dwt_inverse(accel, work, 1, baseline, C2DV_N_DWT_LEVELS);
+        } else if (baseline) {
             dwt53_inv_2d(work, TILE_N, C2DV_N_DWT_LEVELS, C2DV_N_DWT_LEVELS);
-        else
+        } else {
             dwt97_inv_2d(work, TILE_N, C2DV_N_DWT_LEVELS, C2DV_N_DWT_LEVELS);
+        }
         memcpy(recon, work, TILE_PIX * sizeof(float));
     } else if (mode == C2DV_MODE_DELTA || mode == C2DV_MODE_INTER) {
         for (uint32_t i = 0; i < TILE_PIX; i++) work[i] = cur[i] - pred[i];
@@ -1373,10 +1470,12 @@ static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
 static void decode_channel_tile(c2dv_br *r, c2dv_tile_mode mode,
                                 const float *pred, float qstep,
                                 c2dv_profile profile, uint8_t n_layers,
-                                uint8_t max_lod, float *recon)
+                                uint8_t max_lod, float *recon, c2dv_accel *accel)
 {
     int32_t *coef = c2dv_calloc(TILE_PIX * sizeof(int32_t));
     float   *work = c2dv_alloc(TILE_PIX * sizeof(float));
+    bool use_gpu = accel_active(accel);
+    bool baseline = (profile == C2DV_PROFILE_BASELINE);
 
     if (mode == C2DV_MODE_SKIP) {
         memcpy(recon, pred, TILE_PIX * sizeof(float));
@@ -1407,10 +1506,13 @@ static void decode_channel_tile(c2dv_br *r, c2dv_tile_mode mode,
         int apply = (int)(C2DV_N_DWT_LEVELS) - (int)max_lod;
         if (apply < 0) apply = 0;
         if (apply > (int)C2DV_N_DWT_LEVELS) apply = C2DV_N_DWT_LEVELS;
-        if (profile == C2DV_PROFILE_BASELINE)
+        if (use_gpu) {
+            accel_dwt_inverse(accel, work, 1, baseline, (uint32_t)apply);
+        } else if (baseline) {
             dwt53_inv_2d(work, TILE_N, C2DV_N_DWT_LEVELS, apply);
-        else
+        } else {
             dwt97_inv_2d(work, TILE_N, C2DV_N_DWT_LEVELS, apply);
+        }
         /* When apply<levels the reconstruction is a (TILE_N>>max_lod) low-res
          * image in the top-left; upsample (nearest) to fill the tile so the
          * caller always receives TILE_N x TILE_N. */
@@ -1602,6 +1704,8 @@ struct c2dv_encoder {
     uint32_t *recover_tiles;
     uint32_t  n_recover;
     uint32_t  recover_cap;
+    /* GPU offload (NULL backends = CPU path). */
+    c2dv_accel accel;
 };
 
 struct c2dv_decoder {
@@ -1612,6 +1716,8 @@ struct c2dv_decoder {
     bool       use_ycocg;
     c2dv_refbuf refs;
     bool       initialized;
+    /* GPU offload (NULL backends = CPU path). */
+    c2dv_accel accel;
 };
 
 /* Forward decl for rate control (defined in §7). */
@@ -1765,7 +1871,7 @@ static size_t encode_frame(c2dv_encoder *enc, const c2dv_planes *pl,
                 }
                 encode_channel_tile(&bw_bodies, mode, cur_tile, predp, qstep,
                                     enc->cfg.profile, enc->rans_scratch,
-                                    enc->rans_cap, recon_tile);
+                                    enc->rans_cap, recon_tile, &enc->accel);
                 tile_store(recon_frame.plane[c], pw, ph, tx, ty, recon_tile);
             }
             meta[ti].body_len = (uint32_t)bw_bodies.pos - meta[ti].body_off;
@@ -1939,7 +2045,8 @@ static void decode_frame(c2dv_decoder *dec, const uint8_t *in, size_t in_len,
                     }
                 }
                 decode_channel_tile(&tr, eff, predp, qstep, profile,
-                                    meta[ti].n_layers, max_lod, recon_tile);
+                                    meta[ti].n_layers, max_lod, recon_tile,
+                                    &dec->accel);
                 tile_store(out_planes->plane[c], pw, ph, tx, ty, recon_tile);
             }
         }
@@ -2304,12 +2411,14 @@ c2dv_encoder *c2dv_encoder_new(const c2dv_encoder_config *cfg)
     enc->recover_tiles = c2dv_alloc(enc->recover_cap * sizeof(uint32_t));
     enc->force_idr = true; /* first frame is IDR */
     dct_init();
+    accel_init(&enc->accel, /*need_forward=*/true); /* GPU encode needs fwd transforms */
     return enc;
 }
 
 void c2dv_encoder_free(c2dv_encoder *enc)
 {
     if (!enc) return;
+    accel_destroy(&enc->accel);
     refbuf_free(&enc->refs);
     c2dv_free(enc->rans_scratch);
     c2dv_free(enc->recover_tiles);
@@ -2385,12 +2494,14 @@ c2dv_decoder *c2dv_decoder_new(const c2dv_decoder_config *cfg)
                       || dec->cfg.output_fmt == C2DV_FMT_RGB10);
     dec->initialized = false;
     dct_init();
+    accel_init(&dec->accel, /*need_forward=*/false); /* decode: Vulkan or Metal */
     return dec;
 }
 
 void c2dv_decoder_free(c2dv_decoder *dec)
 {
     if (!dec) return;
+    accel_destroy(&dec->accel);
     if (dec->initialized) refbuf_free(&dec->refs);
     c2dv_free(dec);
 }

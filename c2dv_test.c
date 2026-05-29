@@ -442,6 +442,8 @@ static void test_metal(void)
 int main(void)
 {
     printf("=== c2dv test suite ===\n");
+    printf("active accel: Vulkan=%d Metal=%d  (decode transforms run on GPU when present)\n",
+           c2dv_gpu_available(), c2dv_metal_available());
     test_intra_roundtrip();
     test_temporal_static();
     test_temporal_motion();
