@@ -52,6 +52,16 @@ void c2dv_gpu_motion_comp(c2dv_gpu *g, const float *ref_plane, uint32_t pw,
                           uint32_t ph, const int32_t *meta, uint32_t n_tiles,
                           float *pred_tiles);
 
+/* GPU rANS over independent coefficient layers (byte-identical to CPU).
+ * See the c2dv_metal equivalents for the buffer-layout contract. */
+void c2dv_gpu_rans_decode(c2dv_gpu *g, const uint8_t *bytes, size_t bytes_len,
+                          const uint32_t *desc, const uint32_t *coef_off,
+                          uint32_t n_layers, int32_t *coef, size_t coef_count);
+size_t c2dv_gpu_rans_encode(c2dv_gpu *g, const int32_t *coef, size_t coef_count,
+                            const uint32_t *idesc, uint32_t n_layers,
+                            uint8_t *out, size_t out_cap,
+                            uint32_t *body_off, uint32_t *body_len);
+
 #ifdef __cplusplus
 }
 #endif

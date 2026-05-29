@@ -18,6 +18,8 @@ void c2dv_gpu_dct_inverse(c2dv_gpu *g, float *t, uint32_t n) { (void)g;(void)t;(
 void c2dv_gpu_quantize(c2dv_gpu *g, const float *t, int32_t *c, uint32_t n, uint32_t l, float q) { (void)g;(void)t;(void)c;(void)n;(void)l;(void)q; }
 void c2dv_gpu_dequantize(c2dv_gpu *g, const int32_t *c, float *t, uint32_t n, uint32_t l, float q) { (void)g;(void)c;(void)t;(void)n;(void)l;(void)q; }
 void c2dv_gpu_motion_comp(c2dv_gpu *g, const float *r, uint32_t pw, uint32_t ph, const int32_t *m, uint32_t n, float *p) { (void)g;(void)r;(void)pw;(void)ph;(void)m;(void)n;(void)p; }
+void c2dv_gpu_rans_decode(c2dv_gpu *g, const uint8_t *b, size_t bl, const uint32_t *d, const uint32_t *co, uint32_t n, int32_t *c, size_t cc) { (void)g;(void)b;(void)bl;(void)d;(void)co;(void)n;(void)c;(void)cc; }
+size_t c2dv_gpu_rans_encode(c2dv_gpu *g, const int32_t *c, size_t cc, const uint32_t *d, uint32_t n, uint8_t *o, size_t oc, uint32_t *bo, uint32_t *bl) { (void)g;(void)c;(void)cc;(void)d;(void)n;(void)o;(void)oc;(void)bo;(void)bl; return 0; }
 
 #else /* C2DV_HAVE_VULKAN */
 
@@ -47,7 +49,8 @@ typedef struct gpu_pipeline {
 
 enum {
     PIPE_DWT97_FWD, PIPE_DWT97_INV, PIPE_DWT53_FWD, PIPE_DWT53_INV,
-    PIPE_DCT8, PIPE_QUANT, PIPE_MC, PIPE_COUNT
+    PIPE_DCT8, PIPE_QUANT, PIPE_MC,
+    PIPE_RANS_DEC, PIPE_RANS_ENC_P1, PIPE_RANS_ENC_P2, PIPE_COUNT
 };
 
 struct c2dv_gpu {
@@ -138,7 +141,7 @@ static void make_pipeline(c2dv_gpu *g, gpu_pipeline *p, const uint32_t *spv,
     p->push_size = push_size;
     p->shader = make_shader(g, spv, spv_bytes);
 
-    VkDescriptorSetLayoutBinding binds[4];
+    VkDescriptorSetLayoutBinding binds[6];
     for (uint32_t i = 0; i < n_buffers; i++)
         binds[i] = (VkDescriptorSetLayoutBinding){
             .binding = i,
@@ -271,6 +274,9 @@ c2dv_gpu *c2dv_gpu_new(void)
     make_pipeline(g, &g->pipes[PIPE_DCT8],      spv_dct8,      sizeof(spv_dct8),      1, 8);
     make_pipeline(g, &g->pipes[PIPE_QUANT],     spv_quant,     sizeof(spv_quant),     2, 16);
     make_pipeline(g, &g->pipes[PIPE_MC],        spv_motioncomp, sizeof(spv_motioncomp), 3, 12);
+    make_pipeline(g, &g->pipes[PIPE_RANS_DEC],    spv_rans_decode,    sizeof(spv_rans_decode),    4, 4);
+    make_pipeline(g, &g->pipes[PIPE_RANS_ENC_P1], spv_rans_encode_p1, sizeof(spv_rans_encode_p1), 4, 4);
+    make_pipeline(g, &g->pipes[PIPE_RANS_ENC_P2], spv_rans_encode_p2, sizeof(spv_rans_encode_p2), 6, 4);
     return g;
 }
 
@@ -303,8 +309,8 @@ static void dispatch(c2dv_gpu *g, gpu_pipeline *p, gpu_buffer *bufs,
     VkDescriptorSet dset;
     VK_CHECK(vkAllocateDescriptorSets(g->device, &dsa, &dset));
 
-    VkDescriptorBufferInfo dbi[4];
-    VkWriteDescriptorSet writes[4];
+    VkDescriptorBufferInfo dbi[6];
+    VkWriteDescriptorSet writes[6];
     for (uint32_t i = 0; i < n_bufs; i++) {
         dbi[i] = (VkDescriptorBufferInfo){ .buffer = bufs[i].buf, .range = bufs[i].size };
         writes[i] = (VkWriteDescriptorSet){
@@ -436,6 +442,78 @@ void c2dv_gpu_motion_comp(c2dv_gpu *g, const float *ref_plane, uint32_t pw,
     dispatch(g, &g->pipes[PIPE_MC], bufs, 3, &pc, sizeof(pc), n_tiles);
     memcpy(pred_tiles, pb.mapped, (size_t)n_tiles * TILE_FLOATS * sizeof(float));
     free_buffer(g, &rb); free_buffer(g, &pb); free_buffer(g, &mb);
+}
+
+/* ---- GPU rANS ------------------------------------------------------------ */
+
+typedef struct { uint32_t n_layers; } push_rans;
+#define RANS_ALPHA 65u
+static VkDeviceSize round4v(size_t n) { return (VkDeviceSize)((n + 3u) & ~(size_t)3u); }
+
+void c2dv_gpu_rans_decode(c2dv_gpu *g, const uint8_t *bytes, size_t bytes_len,
+                          const uint32_t *desc, const uint32_t *coef_off,
+                          uint32_t n_layers, int32_t *coef, size_t coef_count)
+{
+    gpu_buffer bb = make_buffer(g, round4v(bytes_len));
+    memcpy(bb.mapped, bytes, bytes_len);
+    gpu_buffer db = make_buffer(g, (VkDeviceSize)n_layers * 2 * sizeof(uint32_t));
+    memcpy(db.mapped, desc, (size_t)n_layers * 2 * sizeof(uint32_t));
+    gpu_buffer ob = make_buffer(g, (VkDeviceSize)n_layers * sizeof(uint32_t));
+    memcpy(ob.mapped, coef_off, (size_t)n_layers * sizeof(uint32_t));
+    gpu_buffer cb = make_buffer(g, coef_count * sizeof(int32_t));
+    gpu_buffer bufs[4] = { bb, db, ob, cb };
+    push_rans pc = { n_layers };
+    uint32_t groups = (n_layers + 63u) / 64u;
+    dispatch(g, &g->pipes[PIPE_RANS_DEC], bufs, 4, &pc, sizeof(pc), groups);
+    memcpy(coef, cb.mapped, coef_count * sizeof(int32_t));
+    free_buffer(g, &bb); free_buffer(g, &db); free_buffer(g, &ob); free_buffer(g, &cb);
+}
+
+size_t c2dv_gpu_rans_encode(c2dv_gpu *g, const int32_t *coef, size_t coef_count,
+                            const uint32_t *idesc, uint32_t n_layers,
+                            uint8_t *out, size_t out_cap,
+                            uint32_t *body_off, uint32_t *body_len)
+{
+    gpu_buffer cb = make_buffer(g, coef_count * sizeof(int32_t));
+    memcpy(cb.mapped, coef, coef_count * sizeof(int32_t));
+    gpu_buffer idb = make_buffer(g, (VkDeviceSize)n_layers * 2 * sizeof(uint32_t));
+    memcpy(idb.mapped, idesc, (size_t)n_layers * 2 * sizeof(uint32_t));
+    gpu_buffer fb = make_buffer(g, (VkDeviceSize)n_layers * RANS_ALPHA * sizeof(uint32_t));
+    gpu_buffer sb = make_buffer(g, (VkDeviceSize)n_layers * 3 * sizeof(uint32_t));
+    push_rans pc = { n_layers };
+    uint32_t groups = (n_layers + 63u) / 64u;
+
+    gpu_buffer p1[4] = { cb, idb, fb, sb };
+    dispatch(g, &g->pipes[PIPE_RANS_ENC_P1], p1, 4, &pc, sizeof(pc), groups);
+
+    const uint32_t *sizes = (const uint32_t *)sb.mapped;
+    uint32_t off = 0;
+    uint32_t *boff = malloc((size_t)n_layers * sizeof(uint32_t));
+    for (uint32_t i = 0; i < n_layers; i++) {
+        uint32_t rans_len = sizes[i*3+0], esc_len = sizes[i*3+1], nz = sizes[i*3+2];
+        uint32_t blen = 1u + nz*3u + 4u + rans_len + 4u + esc_len;
+        boff[i] = off;
+        if (body_off) body_off[i] = off;
+        if (body_len) body_len[i] = blen;
+        off += blen;
+    }
+    if ((size_t)off > out_cap) {
+        free(boff);
+        free_buffer(g, &cb); free_buffer(g, &idb); free_buffer(g, &fb); free_buffer(g, &sb);
+        return 0;
+    }
+    gpu_buffer bob = make_buffer(g, (VkDeviceSize)n_layers * sizeof(uint32_t));
+    memcpy(bob.mapped, boff, (size_t)n_layers * sizeof(uint32_t));
+    gpu_buffer outb = make_buffer(g, round4v(off));
+    memset(outb.mapped, 0, round4v(off));
+    gpu_buffer p2[6] = { cb, idb, fb, bob, sb, outb };
+    dispatch(g, &g->pipes[PIPE_RANS_ENC_P2], p2, 6, &pc, sizeof(pc), groups);
+    memcpy(out, outb.mapped, off);
+
+    free(boff);
+    free_buffer(g, &cb); free_buffer(g, &idb); free_buffer(g, &fb);
+    free_buffer(g, &sb); free_buffer(g, &bob); free_buffer(g, &outb);
+    return off;
 }
 
 #endif /* C2DV_HAVE_VULKAN */

@@ -65,7 +65,8 @@ if(C2DV_GPU)
     set(SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/shaders)
     set(SPIRV_DIR ${CMAKE_CURRENT_BINARY_DIR}/spirv)
     file(MAKE_DIRECTORY ${SPIRV_DIR})
-    set(SHADERS dwt97_fwd dwt97_inv dwt53_fwd dwt53_inv dct8 quant motioncomp)
+    set(SHADERS dwt97_fwd dwt97_inv dwt53_fwd dwt53_inv dct8 quant motioncomp
+                rans_decode rans_encode_p1 rans_encode_p2)
     set(SPIRV_HEADER ${CMAKE_CURRENT_BINARY_DIR}/c2dv_spirv.h)
 
     # Compile each shader to a .spv.

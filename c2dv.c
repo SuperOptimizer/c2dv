@@ -89,17 +89,47 @@ static void accel_dct_forward(c2dv_accel *a, float *tiles, uint32_t n)
 /* Forward-capable accel (Vulkan) — encode needs forward transforms. */
 static bool accel_can_encode(const c2dv_accel *a) { return a && a->vk; }
 
-/* Initialize the best available accelerator. need_forward=true (encoder) prefers
- * Vulkan (Metal is decode-only). Leaves both NULL (CPU path) if none. */
+/* GPU rANS over one coefficient layer (n_layers=1). Byte-identical to the CPU
+ * encode_coef_layer/decode_coef_layer, so the bitstream is unchanged. */
+static size_t accel_rans_encode_layer(c2dv_accel *a, const int32_t *coef,
+                                      uint32_t n, uint8_t *out, size_t out_cap)
+{
+    uint32_t idesc[2] = { 0u, n };
+    uint32_t boff, blen;
+    if (a->vk)
+        return c2dv_gpu_rans_encode(a->vk, coef, n, idesc, 1, out, out_cap, &boff, &blen);
+    return c2dv_metal_rans_encode(a->mtl, coef, n, idesc, 1, out, out_cap, &boff, &blen);
+}
+static void accel_rans_decode_layer(c2dv_accel *a, const uint8_t *bytes,
+                                    size_t bytes_len, uint32_t n, int32_t *coef)
+{
+    uint32_t desc[2] = { 0u, n };
+    uint32_t coff[1] = { 0u };
+    if (a->vk)
+        c2dv_gpu_rans_decode(a->vk, bytes, bytes_len, desc, coff, 1, coef, n);
+    else
+        c2dv_metal_rans_decode(a->mtl, bytes, bytes_len, desc, coff, 1, coef, n);
+}
+/* Metal can encode rANS (it's exact integer math, no forward float transform),
+ * so rANS encode is available whenever any backend is active. */
+static bool accel_has_rans(const c2dv_accel *a) { return accel_active(a); }
+
+/* Initialize the best available accelerator. Vulkan (forward+inverse transforms
+ * + rANS) is preferred for both encode and decode. Metal provides inverse
+ * transforms + rANS (both directions) — enough for full decode, and for encode
+ * it still offloads rANS (the forward DWT/DCT stay on CPU, gated separately by
+ * accel_can_encode). `need_forward` is retained for API clarity but Metal is now
+ * accepted for the encoder too (it accelerates the encode rANS). */
 static void accel_init(c2dv_accel *a, bool need_forward)
 {
+    (void)need_forward;
     a->vk = NULL;
     a->mtl = NULL;
     if (c2dv_gpu_available()) {
         a->vk = c2dv_gpu_new();
         if (a->vk) return;
     }
-    if (!need_forward && c2dv_metal_available()) {
+    if (c2dv_metal_available()) {
         a->mtl = c2dv_metal_new();
     }
 }
@@ -1291,6 +1321,35 @@ static void skip_coef_layer(c2dv_br *r)
     r->pos += esc_len;
 }
 
+/* Byte length of the layer body starting at r->pos, without consuming it. */
+static size_t coef_layer_len(const c2dv_br *r)
+{
+    c2dv_br t = *r;
+    size_t start = t.pos;
+    skip_coef_layer(&t);
+    return t.pos - start;
+}
+
+/* Encode one coefficient layer via GPU rANS (byte-identical to the CPU path)
+ * and append it to the writer `w`. */
+static void encode_coef_layer_accel(c2dv_accel *a, c2dv_bw *w,
+                                    const int32_t *coef, uint32_t n,
+                                    uint8_t *scratch, size_t scratch_cap)
+{
+    size_t len = accel_rans_encode_layer(a, coef, n, scratch, scratch_cap);
+    if (len == 0) { w->overflow = true; return; }
+    bw_bytes(w, scratch, len);
+}
+
+/* Decode one coefficient layer via GPU rANS and advance the reader. */
+static void decode_coef_layer_accel(c2dv_accel *a, c2dv_br *r,
+                                    int32_t *coef, uint32_t n)
+{
+    size_t len = coef_layer_len(r);
+    accel_rans_decode_layer(a, r->buf + r->pos, len, n, coef);
+    r->pos += len;
+}
+
 #ifdef C2DV_TEST_HOOKS
 /* Test-only wrappers exposing the CPU coefficient-layer codec so the GPU rANS
  * path can be checked for byte-level interchangeability with the CPU. */
@@ -1458,6 +1517,9 @@ static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
     float   *work = c2dv_alloc(TILE_PIX * sizeof(float));
     bool use_gpu = accel_can_encode(accel);
     bool baseline = (profile == C2DV_PROFILE_BASELINE);
+    /* rANS encode can run on any active backend (exact integer math, no float
+     * forward transform); transform offload requires a forward-capable backend. */
+    bool gpu_rans = accel_has_rans(accel);
 
     if (mode == C2DV_MODE_SKIP) {
         memcpy(recon, pred, TILE_PIX * sizeof(float));
@@ -1481,7 +1543,11 @@ static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
         intra_layer_sizes(sizes);
         uint32_t off = 0;
         for (uint32_t l = 0; l < C2DV_N_LODS; l++) {
-            encode_coef_layer(w, coef + off, sizes[l], rans_scratch, rans_cap);
+            if (gpu_rans)
+                encode_coef_layer_accel(accel, w, coef + off, sizes[l],
+                                        rans_scratch, rans_cap);
+            else
+                encode_coef_layer(w, coef + off, sizes[l], rans_scratch, rans_cap);
             off += sizes[l];
         }
         /* Shared reconstruction. */
@@ -1503,7 +1569,10 @@ static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
         } else {
             dct_quantize(work, qstep, coef);
         }
-        encode_coef_layer(w, coef, TILE_PIX, rans_scratch, rans_cap);
+        if (gpu_rans)
+            encode_coef_layer_accel(accel, w, coef, TILE_PIX, rans_scratch, rans_cap);
+        else
+            encode_coef_layer(w, coef, TILE_PIX, rans_scratch, rans_cap);
         /* Reconstruction = pred + dequantized residual. */
         if (use_gpu) {
             dct_dequantize_to_spatial(coef, qstep, work);
@@ -1518,7 +1587,10 @@ static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
             work[i] = have_pred ? cur[i] - pred[i] : cur[i];
         for (uint32_t i = 0; i < TILE_PIX; i++)
             coef[i] = quantize_one(work[i], qstep);
-        encode_coef_layer(w, coef, TILE_PIX, rans_scratch, rans_cap);
+        if (gpu_rans)
+            encode_coef_layer_accel(accel, w, coef, TILE_PIX, rans_scratch, rans_cap);
+        else
+            encode_coef_layer(w, coef, TILE_PIX, rans_scratch, rans_cap);
         for (uint32_t i = 0; i < TILE_PIX; i++) {
             float v = dequantize_one(coef[i], qstep);
             recon[i] = have_pred ? pred[i] + v : v;
@@ -1542,6 +1614,7 @@ static void decode_channel_tile(c2dv_br *r, c2dv_tile_mode mode,
     float   *work = c2dv_alloc(TILE_PIX * sizeof(float));
     bool use_gpu = accel_active(accel);
     bool baseline = (profile == C2DV_PROFILE_BASELINE);
+    bool gpu_rans = accel_has_rans(accel);
 
     if (mode == C2DV_MODE_SKIP) {
         memcpy(recon, pred, TILE_PIX * sizeof(float));
@@ -1560,7 +1633,8 @@ static void decode_channel_tile(c2dv_br *r, c2dv_tile_mode mode,
         uint32_t off = 0;
         for (uint32_t l = 0; l < n_layers; l++) {
             if (l < want_layers) {
-                decode_coef_layer(r, coef + off, sizes[l]);
+                if (gpu_rans) decode_coef_layer_accel(accel, r, coef + off, sizes[l]);
+                else          decode_coef_layer(r, coef + off, sizes[l]);
             } else {
                 /* Skip fine layers to stay byte-aligned for the next channel. */
                 skip_coef_layer(r);
@@ -1593,7 +1667,8 @@ static void decode_channel_tile(c2dv_br *r, c2dv_tile_mode mode,
                         work[(size_t)(y >> max_lod) * TILE_N + (x >> max_lod)];
         }
     } else if (mode == C2DV_MODE_DELTA || mode == C2DV_MODE_INTER) {
-        decode_coef_layer(r, coef, TILE_PIX);
+        if (gpu_rans) decode_coef_layer_accel(accel, r, coef, TILE_PIX);
+        else          decode_coef_layer(r, coef, TILE_PIX);
         if (use_gpu) {
             dct_dequantize_to_spatial(coef, qstep, work);
             accel_dct_inverse(accel, work, 1);
@@ -1602,7 +1677,8 @@ static void decode_channel_tile(c2dv_br *r, c2dv_tile_mode mode,
         }
         for (uint32_t i = 0; i < TILE_PIX; i++) recon[i] = pred[i] + work[i];
     } else { /* RAW */
-        decode_coef_layer(r, coef, TILE_PIX);
+        if (gpu_rans) decode_coef_layer_accel(accel, r, coef, TILE_PIX);
+        else          decode_coef_layer(r, coef, TILE_PIX);
         bool have_pred = (pred != NULL);
         for (uint32_t i = 0; i < TILE_PIX; i++) {
             float v = dequantize_one(coef[i], qstep);
