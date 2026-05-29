@@ -1232,11 +1232,15 @@ static void tile_store(float *plane, uint32_t pw, uint32_t ph,
 static void encode_coef_layer(c2dv_bw *w, const int32_t *coef, uint32_t n,
                               uint8_t *rans_scratch, size_t rans_cap)
 {
-    /* Histogram. */
+    /* Map each coefficient to (symbol, overflow) exactly once and histogram in
+     * the same pass (coef_to_symbol was previously recomputed 3x per coef). */
+    static _Thread_local uint8_t  syms[TILE_PIX];
+    static _Thread_local uint32_t ovfl[TILE_PIX];
     uint32_t hist[C2DV_ALPHABET] = {0};
     for (uint32_t i = 0; i < n; i++) {
-        uint32_t ov; bool esc;
-        hist[coef_to_symbol(coef[i], &ov, &esc)]++;
+        uint32_t z = zigzag(coef[i]);
+        if (z < C2DV_ESCAPE) { syms[i] = (uint8_t)z; ovfl[i] = 0; hist[z]++; }
+        else { syms[i] = (uint8_t)C2DV_ESCAPE; ovfl[i] = z - C2DV_ESCAPE; hist[C2DV_ESCAPE]++; }
     }
     uint32_t freq[C2DV_ALPHABET];
     rans_normalize(hist, C2DV_ALPHABET, freq);
@@ -1246,25 +1250,20 @@ static void encode_coef_layer(c2dv_bw *w, const int32_t *coef, uint32_t n,
     /* Freq table. */
     rans_write_freqs(w, freq, C2DV_ALPHABET);
 
-    /* Escape stream (forward), length-prefixed. We collect it first. */
+    /* Escape stream (forward), length-prefixed. */
     c2dv_bw esc_bw;
-    /* Bound: each escape <= 5 LEB bytes. Use second half of rans_scratch. */
     size_t half = rans_cap / 2;
     bw_init(&esc_bw, rans_scratch + half, rans_cap - half);
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t ov; bool esc;
-        (void)coef_to_symbol(coef[i], &ov, &esc);
-        if (esc) bw_leb(&esc_bw, ov);
+    if (hist[C2DV_ESCAPE]) {
+        for (uint32_t i = 0; i < n; i++)
+            if (syms[i] == C2DV_ESCAPE) bw_leb(&esc_bw, ovfl[i]);
     }
 
     /* rANS encode symbols in reverse order. */
     rans_enc e;
     rans_enc_init(&e, rans_scratch, half);
-    for (int32_t i = (int32_t)n - 1; i >= 0; i--) {
-        uint32_t ov; bool esc;
-        uint8_t s = coef_to_symbol(coef[i], &ov, &esc);
-        rans_encode_sym(&e, (uint32_t)i % RANS_NSTATES, &sym[s]);
-    }
+    for (int32_t i = (int32_t)n - 1; i >= 0; i--)
+        rans_encode_sym(&e, (uint32_t)i % RANS_NSTATES, &sym[syms[i]]);
     /* Layer framing: [u32 rans_len][rans bytes][u32 esc_len][esc bytes]. */
     size_t rans_len_pos = w->pos;
     bw_u32(w, 0); /* placeholder */
@@ -1285,8 +1284,10 @@ static void decode_coef_layer(c2dv_br *r, int32_t *coef, uint32_t n)
 {
     uint32_t freq[C2DV_ALPHABET];
     rans_read_freqs(r, freq, C2DV_ALPHABET);
-    rans_dtab *dt = c2dv_alloc(sizeof(rans_dtab));
-    rans_build_dtab(freq, C2DV_ALPHABET, dt);
+    /* The 4096-entry slot table is large; keep one per thread instead of
+     * allocating/freeing it per layer. */
+    static _Thread_local rans_dtab dt;
+    rans_build_dtab(freq, C2DV_ALPHABET, &dt);
 
     uint32_t rans_len = br_u32(r);
     const uint8_t *rans_bytes = r->buf + r->pos;
@@ -1301,12 +1302,11 @@ static void decode_coef_layer(c2dv_br *r, int32_t *coef, uint32_t n)
     rans_dec d;
     rans_dec_init(&d, rans_bytes, rans_len);
     for (uint32_t i = 0; i < n; i++) {
-        uint8_t s = rans_dec_advance(&d, i % RANS_NSTATES, dt);
+        uint8_t s = rans_dec_advance(&d, i % RANS_NSTATES, &dt);
         uint32_t ov = 0;
         if (s == C2DV_ESCAPE) ov = (uint32_t)br_leb(&esc_br);
         coef[i] = symbol_to_coef(s, ov);
     }
-    c2dv_free(dt);
 }
 
 /* Advance the reader past one coefficient layer without decoding it (keeps the
