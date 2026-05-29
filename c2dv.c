@@ -1658,11 +1658,22 @@ static void refbuf_free(c2dv_refbuf *rb)
 static void mc_predict(const float *ref, uint32_t pw, uint32_t ph,
                        uint32_t tx, uint32_t ty, int dx, int dy, float *pred)
 {
+    int ox = (int)(tx * TILE_N) + dx;
+    int oy = (int)(ty * TILE_N) + dy;
+    /* Fast path: the whole gathered region is in-bounds — no per-pixel clamp,
+     * so the inner copy vectorizes. This is the common case (interior tiles,
+     * small MVs). */
+    if (ox >= 0 && oy >= 0 && ox + TILE_N <= (int)pw && oy + TILE_N <= (int)ph) {
+        for (int y = 0; y < TILE_N; y++)
+            memcpy(pred + (size_t)y * TILE_N,
+                   ref + (size_t)(oy + y) * pw + ox, TILE_N * sizeof(float));
+        return;
+    }
     for (int y = 0; y < TILE_N; y++) {
-        int sy = (int)(ty * TILE_N) + y + dy;
+        int sy = oy + y;
         if (sy < 0) sy = 0; else if (sy >= (int)ph) sy = (int)ph - 1;
         for (int x = 0; x < TILE_N; x++) {
-            int sx = (int)(tx * TILE_N) + x + dx;
+            int sx = ox + x;
             if (sx < 0) sx = 0; else if (sx >= (int)pw) sx = (int)pw - 1;
             pred[y * TILE_N + x] = ref[(size_t)sy * pw + sx];
         }
@@ -1682,6 +1693,16 @@ static float mc_sad_at(const float *cur_tile, const float *ref, uint32_t pw,
     float s = 0.0f;
     int ox = (int)(tx * TILE_N) + dx;
     int oy = (int)(ty * TILE_N) + dy;
+    /* Fast path: fully in-bounds — no per-pixel clamp, inner loop vectorizes. */
+    if (ox >= 0 && oy >= 0 && ox + TILE_N <= (int)pw && oy + TILE_N <= (int)ph) {
+        for (int y = 0; y < TILE_N; y++) {
+            const float *rrow = ref + (size_t)(oy + y) * pw + ox;
+            const float *crow = cur_tile + (size_t)y * TILE_N;
+            for (int x = 0; x < TILE_N; x++) s += fabsf(crow[x] - rrow[x]);
+            if (s >= limit) return s;
+        }
+        return s;
+    }
     for (int y = 0; y < TILE_N; y++) {
         int sy = oy + y;
         if (sy < 0) sy = 0; else if (sy >= (int)ph) sy = (int)ph - 1;
