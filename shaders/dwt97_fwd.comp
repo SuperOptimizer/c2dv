@@ -1,0 +1,81 @@
+#version 450
+/* Forward 2D CDF 9/7 lifting DWT + Mallat pack, 5 levels, one tile per workgroup.
+ * 128 invocations cooperate over a tile held in shared memory: each level does
+ * a row pass (one thread per row) then a column pass (one thread per column),
+ * separated by barriers. Mirrors dwt97_fwd_2d in c2dv.c. */
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) buffer Planes { float data[]; };
+
+layout(push_constant) uniform Push { uint n_tiles; } pc;
+
+shared float s[TILE_PIX]; /* the tile, row-major, stride TILE_N */
+shared float tmp[TILE_N]; /* scratch for one line (unused across threads) */
+
+/* Symmetric-extension index into a length-n line. */
+int mir(int i, int n) { return i < 0 ? -i : (i >= n ? 2*n - 2 - i : i); }
+
+/* In-place forward lifting on a line held in `line[0..n)` (length n, stride 1
+ * within a local array). Operates on a private copy. */
+void lift_fwd(inout float line[TILE_N], int n) {
+    for (int i = 1; i < n - 1; i += 2) line[i] += DWT_A * (line[i-1] + line[i+1]);
+    if ((n & 1) == 0) line[n-1] += 2.0 * DWT_A * line[n-2];
+    line[0] += 2.0 * DWT_B * line[1];
+    for (int i = 2; i < n; i += 2) line[i] += DWT_B * (line[i-1] + line[(i+1 < n) ? i+1 : n-2]);
+    for (int i = 1; i < n - 1; i += 2) line[i] += DWT_C * (line[i-1] + line[i+1]);
+    if ((n & 1) == 0) line[n-1] += 2.0 * DWT_C * line[n-2];
+    line[0] += 2.0 * DWT_D * line[1];
+    for (int i = 2; i < n; i += 2) line[i] += DWT_D * (line[i-1] + line[(i+1 < n) ? i+1 : n-2]);
+    for (int i = 0; i < n; i += 2) line[i] *= (1.0 / DWT_K);
+    for (int i = 1; i < n; i += 2) line[i] *= DWT_K;
+}
+
+void main() {
+    uint tile = gl_WorkGroupID.x;
+    if (tile >= pc.n_tiles) return;
+    uint base = tile * uint(TILE_PIX);
+    uint lid = gl_LocalInvocationID.x;
+
+    /* Load tile into shared memory (each thread loads one row). */
+    for (int x = 0; x < TILE_N; x++)
+        s[int(lid) * TILE_N + x] = data[base + lid * uint(TILE_N) + uint(x)];
+    barrier();
+
+    int sz = TILE_N;
+    for (int lvl = 0; lvl < N_LEVELS; lvl++) {
+        /* Row pass: thread `lid` handles row lid if lid < sz. */
+        if (int(lid) < sz) {
+            float line[TILE_N];
+            for (int x = 0; x < sz; x++) line[x] = s[int(lid) * TILE_N + x];
+            lift_fwd(line, sz);
+            /* Mallat pack: even->low half, odd->high half. */
+            int h = sz / 2;
+            for (int i = 0; i < h; i++) {
+                s[int(lid) * TILE_N + i]     = line[2*i];
+                s[int(lid) * TILE_N + h + i] = line[2*i + 1];
+            }
+        }
+        barrier();
+        /* Column pass: thread `lid` handles column lid if lid < sz. */
+        if (int(lid) < sz) {
+            float line[TILE_N];
+            for (int y = 0; y < sz; y++) line[y] = s[y * TILE_N + int(lid)];
+            lift_fwd(line, sz);
+            int h = sz / 2;
+            for (int i = 0; i < h; i++) {
+                s[i * TILE_N + int(lid)]       = line[2*i];
+                s[(h + i) * TILE_N + int(lid)] = line[2*i + 1];
+            }
+        }
+        barrier();
+        sz /= 2;
+    }
+
+    /* Store back. */
+    for (int x = 0; x < TILE_N; x++)
+        data[base + lid * uint(TILE_N) + uint(x)] = s[int(lid) * TILE_N + x];
+}

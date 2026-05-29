@@ -1,0 +1,37 @@
+#version 450
+/* Motion-compensated prediction: for each tile, gather a 128x128 block from the
+ * reference plane at integer offset (mv per tile), edge-clamped. One workgroup
+ * per tile, 128 threads (one row each). Mirrors mc_predict in c2dv.c. */
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly  buffer RefPlane { float ref[]; };
+layout(std430, binding = 1) writeonly buffer Pred     { float pred[]; };
+/* Per-tile metadata: tx, ty, mv_dx, mv_dy (ints). */
+layout(std430, binding = 2) readonly  buffer TileMeta { int meta[]; };
+
+layout(push_constant) uniform Push { uint n_tiles; uint pw; uint ph; } pc;
+
+void main() {
+    uint tile = gl_WorkGroupID.x;
+    if (tile >= pc.n_tiles) return;
+    int tx = meta[tile*4u + 0u];
+    int ty = meta[tile*4u + 1u];
+    int dx = meta[tile*4u + 2u];
+    int dy = meta[tile*4u + 3u];
+    int pw = int(pc.pw);
+    int ph = int(pc.ph);
+    int y = int(gl_LocalInvocationID.x);
+
+    int sy = ty * TILE_N + y + dy;
+    sy = clamp(sy, 0, ph - 1);
+    uint obase = tile * uint(TILE_PIX) + uint(y) * uint(TILE_N);
+    for (int x = 0; x < TILE_N; x++) {
+        int sx = tx * TILE_N + x + dx;
+        sx = clamp(sx, 0, pw - 1);
+        pred[obase + uint(x)] = ref[uint(sy) * uint(pw) + uint(sx)];
+    }
+}

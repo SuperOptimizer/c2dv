@@ -1,6 +1,8 @@
 /* c2dv_test.c — round-trip, PSNR, mode, LOD, temporal, RC, packet-loss tests. */
 
 #include "c2dv.h"
+#include "c2dv_gpu.h"
+#include "c2dv_metal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -358,6 +360,85 @@ static void test_gray(void)
     c2dv_encoder_free(enc); c2dv_decoder_free(dec);
 }
 
+static void test_gpu(void)
+{
+    printf("test: GPU backend\n");
+    if (!c2dv_gpu_available()) {
+        printf("  (no Vulkan device present — GPU path skipped, CPU fallback used)\n");
+        return;
+    }
+    c2dv_gpu *g = c2dv_gpu_new();
+    CHECK(g != NULL, "gpu context created");
+    if (!g) return;
+
+    /* Forward then inverse DWT on one tile should round-trip to the input. */
+    const uint32_t nt = 4;
+    float *a = malloc(nt * 16384 * sizeof(float));
+    float *b = malloc(nt * 16384 * sizeof(float));
+    for (uint32_t i = 0; i < nt * 16384; i++) a[i] = (float)((i * 2654435761u) % 251) - 125.0f;
+    memcpy(b, a, nt * 16384 * sizeof(float));
+
+    c2dv_gpu_dwt_forward(g, b, nt, C2DV_GPU_DWT_97);
+    c2dv_gpu_dwt_inverse(g, b, nt, C2DV_GPU_DWT_97, 5);
+    double maxerr = 0;
+    for (uint32_t i = 0; i < nt * 16384; i++) {
+        double e = fabs((double)a[i] - b[i]);
+        if (e > maxerr) maxerr = e;
+    }
+    printf("  GPU DWT fwd+inv round-trip max error = %.4g\n", maxerr);
+    CHECK(maxerr < 0.05, "GPU DWT round-trips (err %.4g)", maxerr);
+
+    /* DCT round-trip. */
+    memcpy(b, a, nt * 16384 * sizeof(float));
+    c2dv_gpu_dct_forward(g, b, nt);
+    c2dv_gpu_dct_inverse(g, b, nt);
+    maxerr = 0;
+    for (uint32_t i = 0; i < nt * 16384; i++) {
+        double e = fabs((double)a[i] - b[i]);
+        if (e > maxerr) maxerr = e;
+    }
+    printf("  GPU DCT fwd+inv round-trip max error = %.4g\n", maxerr);
+    CHECK(maxerr < 0.05, "GPU DCT round-trips (err %.4g)", maxerr);
+
+    free(a); free(b);
+    c2dv_gpu_free(g);
+}
+
+static void test_metal(void)
+{
+    printf("test: Metal decode backend\n");
+    if (!c2dv_metal_available()) {
+        printf("  (no Metal device — skipped, CPU fallback used)\n");
+        return;
+    }
+    c2dv_metal *m = c2dv_metal_new();
+    CHECK(m != NULL, "metal context created (runtime shader compile)");
+    if (!m) return;
+
+    /* Dequant parity vs CPU reference (DCT block layout). */
+    const uint32_t nt = 2;
+    size_t n = (size_t)nt * 16384;
+    int32_t *coef = malloc(n * sizeof(int32_t));
+    float *gpu = malloc(n * sizeof(float));
+    for (size_t i = 0; i < n; i++) coef[i] = (int)((i * 2654435761u) % 17) - 8;
+    c2dv_metal_dequantize(m, coef, gpu, nt, 1, 4.0f);
+    double maxerr = 0;
+    for (size_t i = 0; i < n; i++) {
+        int p = (int)(i % 16384), x = p % 128, y = p / 128;
+        int inblk = (x % 8) + (y % 8) * 8;
+        float step = (inblk == 0) ? 2.0f : 4.0f;
+        int q = coef[i];
+        float ref = q == 0 ? 0.0f : (q < 0 ? -1.0f : 1.0f) * ((float)abs(q) + 0.375f) * step;
+        double e = fabs(gpu[i] - ref);
+        if (e > maxerr) maxerr = e;
+    }
+    printf("  Metal dequant vs CPU max error = %.4g\n", maxerr);
+    CHECK(maxerr < 1e-3, "Metal dequant matches CPU (err %.4g)", maxerr);
+
+    free(coef); free(gpu);
+    c2dv_metal_free(m);
+}
+
 int main(void)
 {
     printf("=== c2dv test suite ===\n");
@@ -369,6 +450,8 @@ int main(void)
     test_packetize();
     test_profiles();
     test_gray();
+    test_gpu();
+    test_metal();
     printf("=== %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

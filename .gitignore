@@ -56,3 +56,9 @@ dkms.conf
 
 # Build directory
 /build/
+
+# Fetched dependencies
+/third_party/
+# Generated SPIR-V / Metal source headers (built by CMake)
+/c2dv_spirv.h
+/c2dv_metal_src.h

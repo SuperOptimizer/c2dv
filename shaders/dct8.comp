@@ -1,0 +1,70 @@
+#version 450
+/* 8x8 DCT-II forward/inverse over a 128x128 tile (256 blocks), one tile per
+ * workgroup. mode push constant: 0 = forward, 1 = inverse. 256 threads, one
+ * 8x8 block each. Mirrors dct8_fwd / dct8_inv in c2dv.c. */
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Planes { float data[]; };
+
+layout(push_constant) uniform Push { uint n_tiles; uint inverse; } pc;
+
+/* DCT-II basis (built on the fly; matches dct_init). */
+float cbasis(int k, int n) {
+    float ck = (k == 0) ? sqrt(1.0 / float(DCT_N)) : sqrt(2.0 / float(DCT_N));
+    return ck * cos(3.14159265358979 * float(2*n + 1) * float(k) / float(2 * DCT_N));
+}
+
+void main() {
+    uint tile = gl_WorkGroupID.x;
+    if (tile >= pc.n_tiles) return;
+    uint blk = gl_LocalInvocationID.x;          /* 0..255 */
+    if (blk >= 256u) return;
+    uint base = tile * uint(TILE_PIX);
+    int blocks_per_row = TILE_N / DCT_N;        /* 16 */
+    int bx = int(blk % uint(blocks_per_row)) * DCT_N;
+    int by = int(blk / uint(blocks_per_row)) * DCT_N;
+
+    float in_[64];
+    for (int y = 0; y < DCT_N; y++)
+        for (int x = 0; x < DCT_N; x++)
+            in_[y*DCT_N + x] = data[base + uint((by+y)*TILE_N + (bx+x))];
+
+    float out_[64];
+    float t[64];
+    if (pc.inverse == 0u) {
+        /* forward: rows then columns */
+        for (int y = 0; y < DCT_N; y++)
+            for (int u = 0; u < DCT_N; u++) {
+                float acc = 0.0;
+                for (int x = 0; x < DCT_N; x++) acc += in_[y*DCT_N+x] * cbasis(u, x);
+                t[y*DCT_N+u] = acc;
+            }
+        for (int u = 0; u < DCT_N; u++)
+            for (int v = 0; v < DCT_N; v++) {
+                float acc = 0.0;
+                for (int y = 0; y < DCT_N; y++) acc += t[y*DCT_N+u] * cbasis(v, y);
+                out_[v*DCT_N+u] = acc;
+            }
+    } else {
+        for (int u = 0; u < DCT_N; u++)
+            for (int y = 0; y < DCT_N; y++) {
+                float acc = 0.0;
+                for (int v = 0; v < DCT_N; v++) acc += in_[v*DCT_N+u] * cbasis(v, y);
+                t[y*DCT_N+u] = acc;
+            }
+        for (int y = 0; y < DCT_N; y++)
+            for (int x = 0; x < DCT_N; x++) {
+                float acc = 0.0;
+                for (int u = 0; u < DCT_N; u++) acc += t[y*DCT_N+u] * cbasis(u, x);
+                out_[y*DCT_N+x] = acc;
+            }
+    }
+
+    for (int y = 0; y < DCT_N; y++)
+        for (int x = 0; x < DCT_N; x++)
+            data[base + uint((by+y)*TILE_N + (bx+x))] = out_[y*DCT_N + x];
+}

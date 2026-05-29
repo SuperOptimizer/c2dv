@@ -1,0 +1,39 @@
+#version 450
+/* Inverse 5/3 reversible lifting DWT (BASELINE), apply_levels for LOD. */
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) buffer Planes { float data[]; };
+layout(push_constant) uniform Push { uint n_tiles; uint apply_levels; } pc;
+shared float s[TILE_PIX];
+void unlift(inout float line[TILE_N], int n) {
+    line[0] -= floor((line[1]*2.0 + 2.0) * 0.25);
+    for (int i = 2; i < n; i += 2) line[i] -= floor((line[i-1] + line[(i+1<n)?i+1:n-2] + 2.0) * 0.25);
+    for (int i = 1; i < n - 1; i += 2) line[i] += floor((line[i-1] + line[i+1]) * 0.5);
+    if ((n & 1) == 0) line[n-1] += floor(line[n-2]);
+}
+void main() {
+    uint tile = gl_WorkGroupID.x; if (tile >= pc.n_tiles) return;
+    uint base = tile * uint(TILE_PIX); uint lid = gl_LocalInvocationID.x;
+    for (int x = 0; x < TILE_N; x++) s[int(lid)*TILE_N + x] = data[base + lid*uint(TILE_N) + uint(x)];
+    barrier();
+    int sz = TILE_N >> N_LEVELS;
+    for (uint lvl = 0u; lvl < pc.apply_levels; lvl++) {
+        int s2 = sz*2;
+        if (int(lid) < s2) {
+            float line[TILE_N]; int h = s2/2;
+            for (int i=0;i<h;i++){ line[2*i]=s[i*TILE_N+int(lid)]; line[2*i+1]=s[(h+i)*TILE_N+int(lid)]; }
+            unlift(line, s2);
+            for (int y=0;y<s2;y++) s[y*TILE_N+int(lid)] = line[y];
+        }
+        barrier();
+        if (int(lid) < s2) {
+            float line[TILE_N]; int h = s2/2;
+            for (int i=0;i<h;i++){ line[2*i]=s[int(lid)*TILE_N+i]; line[2*i+1]=s[int(lid)*TILE_N+h+i]; }
+            unlift(line, s2);
+            for (int x=0;x<s2;x++) s[int(lid)*TILE_N+x] = line[x];
+        }
+        barrier(); sz = s2;
+    }
+    for (int x = 0; x < TILE_N; x++) data[base + lid*uint(TILE_N) + uint(x)] = s[int(lid)*TILE_N + x];
+}
