@@ -1513,8 +1513,10 @@ static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
                                 uint8_t *rans_scratch, size_t rans_cap,
                                 float *recon, c2dv_accel *accel)
 {
-    int32_t *coef = c2dv_alloc(TILE_PIX * sizeof(int32_t));
-    float   *work = c2dv_alloc(TILE_PIX * sizeof(float));
+    /* Thread-local scratch reused across all tiles/channels (one set per worker
+     * thread) — avoids a malloc/free pair per channel per tile. */
+    static _Thread_local int32_t coef[TILE_PIX];
+    static _Thread_local float   work[TILE_PIX];
     bool use_gpu = accel_can_encode(accel);
     bool baseline = (profile == C2DV_PROFILE_BASELINE);
     /* rANS encode can run on any active backend (exact integer math, no float
@@ -1523,7 +1525,6 @@ static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
 
     if (mode == C2DV_MODE_SKIP) {
         memcpy(recon, pred, TILE_PIX * sizeof(float));
-        c2dv_free(coef); c2dv_free(work);
         return;
     }
 
@@ -1596,8 +1597,6 @@ static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
             recon[i] = have_pred ? pred[i] + v : v;
         }
     }
-    c2dv_free(coef);
-    c2dv_free(work);
 }
 
 /* ---- per-channel tile decode --------------------------------------------- */
@@ -1610,19 +1609,21 @@ static void decode_channel_tile(c2dv_br *r, c2dv_tile_mode mode,
                                 c2dv_profile profile, uint8_t n_layers,
                                 uint8_t max_lod, float *recon, c2dv_accel *accel)
 {
-    int32_t *coef = c2dv_calloc(TILE_PIX * sizeof(int32_t));
-    float   *work = c2dv_alloc(TILE_PIX * sizeof(float));
+    /* Thread-local scratch reused across tiles. coef is zeroed only on the INTRA
+     * path (where LOD-skipped layers must read as zero); other modes fill it. */
+    static _Thread_local int32_t coef[TILE_PIX];
+    static _Thread_local float   work[TILE_PIX];
     bool use_gpu = accel_active(accel);
     bool baseline = (profile == C2DV_PROFILE_BASELINE);
     bool gpu_rans = accel_has_rans(accel);
 
     if (mode == C2DV_MODE_SKIP) {
         memcpy(recon, pred, TILE_PIX * sizeof(float));
-        c2dv_free(coef); c2dv_free(work);
         return;
     }
 
     if (mode == C2DV_MODE_INTRA) {
+        memset(coef, 0, TILE_PIX * sizeof(int32_t)); /* LOD-skipped layers read 0 */
         uint32_t sizes[C2DV_N_LODS];
         intra_layer_sizes(sizes);
         /* Decode only the layers we want for max_lod: layer l reconstructs LOD
@@ -1685,8 +1686,6 @@ static void decode_channel_tile(c2dv_br *r, c2dv_tile_mode mode,
             recon[i] = have_pred ? pred[i] + v : v;
         }
     }
-    c2dv_free(coef);
-    c2dv_free(work);
 }
 
 /* ========================================================================= */
@@ -1731,11 +1730,31 @@ static void mc_predict(const float *ref, uint32_t pw, uint32_t ph,
     }
 }
 
-/* Sum of absolute differences between a tile and a prediction (luma only). */
-static float tile_sad(const float *a, const float *b)
+
+/* SAD of cur_tile against the motion-compensated reference at (dx,dy), computed
+ * directly from `ref` (no intermediate prediction buffer) with early-out: as
+ * soon as the running SAD exceeds `limit` we stop and return a value > limit.
+ * This is the motion-search inner loop, so the early-out is a big win — most
+ * candidates are worse than the incumbent best. */
+static float mc_sad_at(const float *cur_tile, const float *ref, uint32_t pw,
+                       uint32_t ph, uint32_t tx, uint32_t ty,
+                       int dx, int dy, float limit)
 {
     float s = 0.0f;
-    for (uint32_t i = 0; i < TILE_PIX; i++) s += fabsf(a[i] - b[i]);
+    int ox = (int)(tx * TILE_N) + dx;
+    int oy = (int)(ty * TILE_N) + dy;
+    for (int y = 0; y < TILE_N; y++) {
+        int sy = oy + y;
+        if (sy < 0) sy = 0; else if (sy >= (int)ph) sy = (int)ph - 1;
+        const float *rrow = ref + (size_t)sy * pw;
+        const float *crow = cur_tile + (size_t)y * TILE_N;
+        for (int x = 0; x < TILE_N; x++) {
+            int sx = ox + x;
+            if (sx < 0) sx = 0; else if (sx >= (int)pw) sx = (int)pw - 1;
+            s += fabsf(crow[x] - rrow[sx]);
+        }
+        if (s >= limit) return s; /* early-out: already worse than incumbent */
+    }
     return s;
 }
 
@@ -1746,10 +1765,8 @@ static void mc_search(const float *cur_tile, const float *ref, uint32_t pw,
                       int seed_dx, int seed_dy, int range,
                       int *best_dx, int *best_dy, float *best_sad)
 {
-    float pred[TILE_PIX];
     int bdx = seed_dx, bdy = seed_dy;
-    mc_predict(ref, pw, ph, tx, ty, bdx, bdy, pred);
-    float bsad = tile_sad(cur_tile, pred);
+    float bsad = mc_sad_at(cur_tile, ref, pw, ph, tx, ty, bdx, bdy, 1e30f);
 
     int step = range;
     while (step >= 1) {
@@ -1760,8 +1777,7 @@ static void mc_search(const float *cur_tile, const float *ref, uint32_t pw,
             int ndx = cx + dxs[k], ndy = cy + dys[k];
             if (ndx < -range || ndx > range || ndy < -range || ndy > range)
                 continue;
-            mc_predict(ref, pw, ph, tx, ty, ndx, ndy, pred);
-            float sad = tile_sad(cur_tile, pred);
+            float sad = mc_sad_at(cur_tile, ref, pw, ph, tx, ty, ndx, ndy, bsad);
             if (sad < bsad) { bsad = sad; bdx = ndx; bdy = ndy; }
         }
         if (bdx == cx && bdy == cy) step /= 2;
@@ -1887,9 +1903,7 @@ static c2dv_tile_mode decide_tile_mode(
         return C2DV_MODE_INTRA;
 
     /* SKIP test against colocated reference (zero MV). */
-    float pred[TILE_PIX];
-    mc_predict(ref_luma, pw, ph, tx, ty, 0, 0, pred);
-    float sad0 = tile_sad(cur_luma_tile, pred);
+    float sad0 = mc_sad_at(cur_luma_tile, ref_luma, pw, ph, tx, ty, 0, 0, 1e30f);
     const float skip_thresh = (float)TILE_PIX * 1.5f; /* avg |diff| < 1.5 */
     if (sad0 < skip_thresh) return C2DV_MODE_SKIP;
 
@@ -1960,69 +1974,91 @@ static size_t encode_frame(c2dv_encoder *enc, const c2dv_planes *pl,
 
     enc_tile_meta *meta = c2dv_calloc(NT * sizeof(enc_tile_meta));
 
-    /* Bodies blob (worst case: every tile INTRA). Reuse a generous scratch. */
-    size_t bodies_cap = out_cap; /* bodies can't exceed total budget */
-    uint8_t *bodies = c2dv_alloc(bodies_cap);
-    c2dv_bw bw_bodies;
-    bw_init(&bw_bodies, bodies, bodies_cap);
-
     /* Reconstruction target for this frame -> next reference. */
     c2dv_planes recon_frame;
     planes_alloc(&recon_frame, pw, ph, nch);
 
-    float cur_tile[TILE_PIX];
-    float pred_tile[TILE_PIX];
-    float recon_tile[TILE_PIX];
+    /* Each tile encodes into its own private body buffer so the per-tile loop
+     * parallelizes cleanly; bodies are concatenated in order afterward. A tile
+     * body is bounded by per-channel worst case (all INTRA + escapes). */
+    size_t tile_body_cap = (size_t)TILE_PIX * nch * 8 + 4096;
+    uint8_t *tile_bodies = c2dv_alloc((size_t)NT * tile_body_cap);
+    /* GPU rANS shares one device context (not thread-safe); only parallelize the
+     * CPU path. The GPU path keeps the serial loop (its work is on-device). */
+    bool serial = accel_active(&enc->accel);
 
-    for (uint32_t ty = 0; ty < TY; ty++) {
-        for (uint32_t tx = 0; tx < TX; tx++) {
-            uint32_t ti = ty * TX + tx;
-            tile_extract(pl->plane[0], pw, ph, tx, ty, cur_tile);
+#if defined(C2DV_HAVE_OPENMP)
+    #pragma omp parallel for schedule(dynamic, 1) if(!serial)
+#endif
+    for (uint32_t ti = 0; ti < NT; ti++) {
+        uint32_t ty = ti / TX, tx = ti % TX;
+        /* Per-thread tile scratch. */
+        float cur_tile[TILE_PIX], pred_tile[TILE_PIX], recon_tile[TILE_PIX];
+        /* Per-thread rANS scratch (CPU encode); GPU path uses its own. */
+        static _Thread_local uint8_t *t_rans = NULL;
+        static _Thread_local size_t t_rans_cap = 0;
+        if (!t_rans) { t_rans_cap = (size_t)TILE_PIX * 8 + 4096; t_rans = c2dv_alloc(t_rans_cap); }
 
-            bool force_intra = idr;
-            if (gdr && tx == gdr_band) force_intra = true;
-            /* targeted recovery: force-INTRA requested tiles */
-            for (uint32_t k = 0; k < enc->n_recover; k++)
-                if (enc->recover_tiles[k] == ti) force_intra = true;
+        tile_extract(pl->plane[0], pw, ph, tx, ty, cur_tile);
 
-            const int16_t *emv = NULL;
-            if (side && side->tile_mvs && side->n_tile_mvs == NT)
-                emv = &side->tile_mvs[2 * ti];
+        bool force_intra = idr;
+        if (gdr && tx == gdr_band) force_intra = true;
+        for (uint32_t k = 0; k < enc->n_recover; k++)
+            if (enc->recover_tiles[k] == ti) force_intra = true;
 
-            int mvx, mvy;
-            c2dv_tile_mode mode = decide_tile_mode(
-                cur_tile, enc->refs.valid[0] ? enc->refs.ref[0].plane[0] : NULL,
-                pw, ph, tx, ty, gdx, gdy, emv, enc->refs.valid[0],
-                force_intra, enc->cfg.profile, &mvx, &mvy);
+        const int16_t *emv = NULL;
+        if (side && side->tile_mvs && side->n_tile_mvs == NT)
+            emv = &side->tile_mvs[2 * ti];
 
-            meta[ti].mode = mode;
-            meta[ti].ref_id = 0;
-            meta[ti].chroma = C2DV_CHROMA_444;
-            meta[ti].mv_dx = (int16_t)mvx;
-            meta[ti].mv_dy = (int16_t)mvy;
-            meta[ti].n_layers = (mode == C2DV_MODE_INTRA) ? C2DV_N_LODS : 1;
-            meta[ti].body_off = (uint32_t)bw_bodies.pos;
+        int mvx, mvy;
+        c2dv_tile_mode mode = decide_tile_mode(
+            cur_tile, enc->refs.valid[0] ? enc->refs.ref[0].plane[0] : NULL,
+            pw, ph, tx, ty, gdx, gdy, emv, enc->refs.valid[0],
+            force_intra, enc->cfg.profile, &mvx, &mvy);
 
-            /* Encode each channel. */
-            for (uint32_t c = 0; c < nch; c++) {
-                tile_extract(pl->plane[c], pw, ph, tx, ty, cur_tile);
-                const float *predp = NULL;
-                if (mode == C2DV_MODE_SKIP || mode == C2DV_MODE_DELTA) {
-                    mc_predict(enc->refs.ref[0].plane[c], pw, ph, tx, ty, 0, 0,
-                               pred_tile);
-                    predp = pred_tile;
-                } else if (mode == C2DV_MODE_INTER) {
-                    mc_predict(enc->refs.ref[0].plane[c], pw, ph, tx, ty, mvx,
-                               mvy, pred_tile);
-                    predp = pred_tile;
-                }
-                encode_channel_tile(&bw_bodies, mode, cur_tile, predp, qstep,
-                                    enc->cfg.profile, enc->rans_scratch,
-                                    enc->rans_cap, recon_tile, &enc->accel);
-                tile_store(recon_frame.plane[c], pw, ph, tx, ty, recon_tile);
+        meta[ti].mode = mode;
+        meta[ti].ref_id = 0;
+        meta[ti].chroma = C2DV_CHROMA_444;
+        meta[ti].mv_dx = (int16_t)mvx;
+        meta[ti].mv_dy = (int16_t)mvy;
+        meta[ti].n_layers = (mode == C2DV_MODE_INTRA) ? C2DV_N_LODS : 1;
+
+        c2dv_bw tbw;
+        bw_init(&tbw, tile_bodies + (size_t)ti * tile_body_cap, tile_body_cap);
+        for (uint32_t c = 0; c < nch; c++) {
+            tile_extract(pl->plane[c], pw, ph, tx, ty, cur_tile);
+            const float *predp = NULL;
+            if (mode == C2DV_MODE_SKIP || mode == C2DV_MODE_DELTA) {
+                mc_predict(enc->refs.ref[0].plane[c], pw, ph, tx, ty, 0, 0, pred_tile);
+                predp = pred_tile;
+            } else if (mode == C2DV_MODE_INTER) {
+                mc_predict(enc->refs.ref[0].plane[c], pw, ph, tx, ty, mvx, mvy, pred_tile);
+                predp = pred_tile;
             }
-            meta[ti].body_len = (uint32_t)bw_bodies.pos - meta[ti].body_off;
+            encode_channel_tile(&tbw, mode, cur_tile, predp, qstep,
+                                enc->cfg.profile, t_rans, t_rans_cap,
+                                recon_tile, &enc->accel);
+            tile_store(recon_frame.plane[c], pw, ph, tx, ty, recon_tile);
         }
+        meta[ti].body_len = (uint32_t)tbw.pos;
+        if (tbw.overflow) meta[ti].body_len = 0xffffffffu; /* signal overflow */
+    }
+
+    /* Concatenate per-tile bodies in order. */
+    size_t bodies_cap = out_cap;
+    uint8_t *bodies = c2dv_alloc(bodies_cap);
+    c2dv_bw bw_bodies;
+    bw_init(&bw_bodies, bodies, bodies_cap);
+    bool any_overflow = false;
+    for (uint32_t ti = 0; ti < NT; ti++) {
+        if (meta[ti].body_len == 0xffffffffu) { any_overflow = true; break; }
+        meta[ti].body_off = (uint32_t)bw_bodies.pos;
+        bw_bytes(&bw_bodies, tile_bodies + (size_t)ti * tile_body_cap, meta[ti].body_len);
+    }
+    c2dv_free(tile_bodies);
+    if (any_overflow) {
+        c2dv_free(bodies); c2dv_free(meta); planes_free(&recon_frame);
+        return 0;
     }
 
     /* ---- assemble the frame: magic + header + directory + bodies ---- */
@@ -2160,42 +2196,39 @@ static void decode_frame(c2dv_decoder *dec, const uint8_t *in, size_t in_len,
     uint8_t max_lod = dec->cfg.max_lod;
     if (max_lod > C2DV_N_DWT_LEVELS) max_lod = C2DV_N_DWT_LEVELS;
 
-    float pred_tile[TILE_PIX];
-    float recon_tile[TILE_PIX];
-
-    for (uint32_t ty = 0; ty < TY; ty++) {
-        for (uint32_t tx = 0; tx < TX; tx++) {
-            uint32_t ti = ty * TX + tx;
-            c2dv_tile_mode mode = meta[ti].mode;
-            c2dv_br tr;
-            br_init(&tr, in + meta[ti].body_off, meta[ti].body_len);
-            for (uint32_t c = 0; c < nch; c++) {
-                const float *predp = NULL;
-                if (have_ref &&
-                    (mode == C2DV_MODE_SKIP || mode == C2DV_MODE_DELTA)) {
-                    mc_predict(dec->refs.ref[0].plane[c], pw, ph, tx, ty, 0, 0,
-                               pred_tile);
-                    predp = pred_tile;
-                } else if (have_ref && mode == C2DV_MODE_INTER) {
-                    mc_predict(dec->refs.ref[0].plane[c], pw, ph, tx, ty,
-                               meta[ti].mv_dx, meta[ti].mv_dy, pred_tile);
-                    predp = pred_tile;
-                }
-                /* If the reference is missing (loss) treat as zero prediction. */
-                c2dv_tile_mode eff = mode;
-                if (!have_ref && mode != C2DV_MODE_INTRA) {
-                    /* Concealment: best effort — decode residual against zero. */
-                    if (mode == C2DV_MODE_SKIP) {
-                        memset(recon_tile, 0, sizeof(recon_tile));
-                        tile_store(out_planes->plane[c], pw, ph, tx, ty, recon_tile);
-                        continue;
-                    }
-                }
-                decode_channel_tile(&tr, eff, predp, qstep, profile,
-                                    meta[ti].n_layers, max_lod, recon_tile,
-                                    &dec->accel);
-                tile_store(out_planes->plane[c], pw, ph, tx, ty, recon_tile);
+    /* Tiles are independently decodable (each body located via the directory),
+     * so the loop parallelizes across tiles. GPU accel shares one device context
+     * (not thread-safe), so only parallelize the CPU path. */
+    bool serial = accel_active(&dec->accel);
+#if defined(C2DV_HAVE_OPENMP)
+    #pragma omp parallel for schedule(dynamic, 1) if(!serial)
+#endif
+    for (uint32_t ti = 0; ti < NT; ti++) {
+        uint32_t ty = ti / TX, tx = ti % TX;
+        float pred_tile[TILE_PIX], recon_tile[TILE_PIX];
+        c2dv_tile_mode mode = meta[ti].mode;
+        c2dv_br tr;
+        br_init(&tr, in + meta[ti].body_off, meta[ti].body_len);
+        for (uint32_t c = 0; c < nch; c++) {
+            const float *predp = NULL;
+            if (have_ref && (mode == C2DV_MODE_SKIP || mode == C2DV_MODE_DELTA)) {
+                mc_predict(dec->refs.ref[0].plane[c], pw, ph, tx, ty, 0, 0, pred_tile);
+                predp = pred_tile;
+            } else if (have_ref && mode == C2DV_MODE_INTER) {
+                mc_predict(dec->refs.ref[0].plane[c], pw, ph, tx, ty,
+                           meta[ti].mv_dx, meta[ti].mv_dy, pred_tile);
+                predp = pred_tile;
             }
+            if (!have_ref && mode != C2DV_MODE_INTRA && mode == C2DV_MODE_SKIP) {
+                /* Concealment: missing reference, copy nothing. */
+                memset(recon_tile, 0, sizeof(recon_tile));
+                tile_store(out_planes->plane[c], pw, ph, tx, ty, recon_tile);
+                continue;
+            }
+            decode_channel_tile(&tr, mode, predp, qstep, profile,
+                                meta[ti].n_layers, max_lod, recon_tile,
+                                &dec->accel);
+            tile_store(out_planes->plane[c], pw, ph, tx, ty, recon_tile);
         }
     }
 

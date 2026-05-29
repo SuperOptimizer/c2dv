@@ -135,3 +135,6 @@ enable_testing()
 add_executable(c2dv_test c2dv_test.c)
 target_link_libraries(c2dv_test PRIVATE c2dv)
 add_test(NAME c2dv_test COMMAND c2dv_test)
+
+add_executable(c2dv_bench c2dv_bench.c)
+target_link_libraries(c2dv_bench PRIVATE c2dv)
