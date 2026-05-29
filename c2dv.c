@@ -1711,26 +1711,28 @@ static void mc_predict(const float *ref, uint32_t pw, uint32_t ph,
 /* SAD of cur_tile against the motion-compensated reference at (dx,dy), computed
  * directly from `ref` (no intermediate prediction buffer) with early-out: as
  * soon as the running SAD exceeds `limit` we stop and return a value > limit.
- * This is the motion-search inner loop, so the early-out is a big win — most
- * candidates are worse than the incumbent best. */
-static float mc_sad_at(const float *cur_tile, const float *ref, uint32_t pw,
-                       uint32_t ph, uint32_t tx, uint32_t ty,
-                       int dx, int dy, float limit)
+ * `row_step` subsamples rows during search (step=2 estimates on half the rows
+ * and doubles; the search inner loop is the #1 encode hot spot and the estimate
+ * is accurate enough to rank candidates). Use step=1 for the final SAD. */
+static float mc_sad_step(const float *cur_tile, const float *ref, uint32_t pw,
+                         uint32_t ph, uint32_t tx, uint32_t ty,
+                         int dx, int dy, float limit, int row_step)
 {
     float s = 0.0f;
     int ox = (int)(tx * TILE_N) + dx;
     int oy = (int)(ty * TILE_N) + dy;
-    /* Fast path: fully in-bounds — no per-pixel clamp, inner loop vectorizes. */
+    float scale = (float)row_step;
+    float slim = limit / scale; /* compare in subsampled space */
     if (ox >= 0 && oy >= 0 && ox + TILE_N <= (int)pw && oy + TILE_N <= (int)ph) {
-        for (int y = 0; y < TILE_N; y++) {
+        for (int y = 0; y < TILE_N; y += row_step) {
             const float *rrow = ref + (size_t)(oy + y) * pw + ox;
             const float *crow = cur_tile + (size_t)y * TILE_N;
             for (int x = 0; x < TILE_N; x++) s += fabsf(crow[x] - rrow[x]);
-            if (s >= limit) return s;
+            if (s >= slim) return s * scale;
         }
-        return s;
+        return s * scale;
     }
-    for (int y = 0; y < TILE_N; y++) {
+    for (int y = 0; y < TILE_N; y += row_step) {
         int sy = oy + y;
         if (sy < 0) sy = 0; else if (sy >= (int)ph) sy = (int)ph - 1;
         const float *rrow = ref + (size_t)sy * pw;
@@ -1740,9 +1742,16 @@ static float mc_sad_at(const float *cur_tile, const float *ref, uint32_t pw,
             if (sx < 0) sx = 0; else if (sx >= (int)pw) sx = (int)pw - 1;
             s += fabsf(crow[x] - rrow[sx]);
         }
-        if (s >= limit) return s; /* early-out: already worse than incumbent */
+        if (s >= slim) return s * scale;
     }
-    return s;
+    return s * scale;
+}
+
+static inline float mc_sad_at(const float *cur_tile, const float *ref, uint32_t pw,
+                              uint32_t ph, uint32_t tx, uint32_t ty,
+                              int dx, int dy, float limit)
+{
+    return mc_sad_step(cur_tile, ref, pw, ph, tx, ty, dx, dy, limit, 1);
 }
 
 /* Small diamond integer-pel motion search on the luma plane around a seed MV.
@@ -1763,6 +1772,9 @@ static void mc_search(const float *cur_tile, const float *ref, uint32_t pw,
         return;
     }
 
+    /* Search with row-subsampled SAD (2x faster, accurate enough to rank
+     * candidates); bsad here is an estimate. */
+    float bsad_est = mc_sad_step(cur_tile, ref, pw, ph, tx, ty, bdx, bdy, 1e30f, 2);
     int step = range;
     while (step >= 1) {
         int cx = bdx, cy = bdy;
@@ -1772,12 +1784,14 @@ static void mc_search(const float *cur_tile, const float *ref, uint32_t pw,
             int ndx = cx + dxs[k], ndy = cy + dys[k];
             if (ndx < -range || ndx > range || ndy < -range || ndy > range)
                 continue;
-            float sad = mc_sad_at(cur_tile, ref, pw, ph, tx, ty, ndx, ndy, bsad);
-            if (sad < bsad) { bsad = sad; bdx = ndx; bdy = ndy; }
+            float sad = mc_sad_step(cur_tile, ref, pw, ph, tx, ty, ndx, ndy, bsad_est, 2);
+            if (sad < bsad_est) { bsad_est = sad; bdx = ndx; bdy = ndy; }
         }
         if (bdx == cx && bdy == cy) step /= 2;
     }
-    *best_dx = bdx; *best_dy = bdy; *best_sad = bsad;
+    /* Full SAD for the chosen MV (used by the mode decision). */
+    *best_dx = bdx; *best_dy = bdy;
+    *best_sad = mc_sad_at(cur_tile, ref, pw, ph, tx, ty, bdx, bdy, 1e30f);
 }
 
 /* Estimate a whole-frame global motion vector by searching the luma plane on a
