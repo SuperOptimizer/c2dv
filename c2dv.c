@@ -89,6 +89,33 @@ static void accel_dct_forward(c2dv_accel *a, float *tiles, uint32_t n)
 /* Forward-capable accel (Vulkan) — encode needs forward transforms. */
 static bool accel_can_encode(const c2dv_accel *a) { return a && a->vk; }
 
+/* Frame-level batched rANS: the only granularity at which GPU rANS pays off
+ * (one dispatch for all of a frame's layers, ~690x faster than per-layer). */
+static bool accel_can_batch_rans(const c2dv_accel *a) { return accel_active(a); }
+static size_t accel_rans_encode_batch(c2dv_accel *a, const int32_t *coef,
+                                      size_t coef_count, const uint32_t *idesc,
+                                      uint32_t n_layers, uint8_t *out,
+                                      size_t out_cap, uint32_t *body_off,
+                                      uint32_t *body_len)
+{
+    if (a->vk)
+        return c2dv_gpu_rans_encode(a->vk, coef, coef_count, idesc, n_layers,
+                                    out, out_cap, body_off, body_len);
+    return c2dv_metal_rans_encode(a->mtl, coef, coef_count, idesc, n_layers,
+                                  out, out_cap, body_off, body_len);
+}
+static void accel_rans_decode_batch(c2dv_accel *a, const uint8_t *bytes,
+                                    size_t bytes_len, const uint32_t *desc,
+                                    const uint32_t *coef_off, uint32_t n_layers,
+                                    int32_t *coef, size_t coef_count)
+{
+    if (a->vk)
+        c2dv_gpu_rans_decode(a->vk, bytes, bytes_len, desc, coef_off, n_layers,
+                             coef, coef_count);
+    else
+        c2dv_metal_rans_decode(a->mtl, bytes, bytes_len, desc, coef_off, n_layers,
+                               coef, coef_count);
+}
 
 /* Initialize the best available accelerator. Vulkan (forward+inverse transforms
  * + rANS) is preferred for both encode and decode. Metal provides inverse
@@ -2102,6 +2129,146 @@ static size_t encode_frame(c2dv_encoder *enc, const c2dv_planes *pl,
     return ok ? frame_len : 0;
 }
 
+
+/* ---- batched GPU frame decode -------------------------------------------- */
+
+/* Byte length of the coefficient-layer body at r->pos (without consuming). */
+static size_t coef_layer_span(const c2dv_br *r)
+{
+    c2dv_br t = *r; size_t s = t.pos; skip_coef_layer(&t); return t.pos - s;
+}
+
+/* Fully batched GPU decode at full resolution (max_lod == 0):
+ *   1) gather every coded layer -> one rANS decode dispatch -> frame coef buffer
+ *   2) dequant + inverse transform, batched per class (all INTRA tiles' DWT in
+ *      one dispatch; all DELTA/INTER tiles' DCT in one dispatch)
+ *   3) parallel scatter: MC + residual add into the output planes
+ * Collapses the per-tile dispatch storm into ~4 dispatches. */
+static void decode_frame_gpu(c2dv_decoder *dec, const uint8_t *in, size_t in_len,
+                             const enc_tile_meta *meta, uint32_t NT, uint32_t TX,
+                             uint32_t nch, uint32_t pw, uint32_t ph,
+                             c2dv_profile profile, float qstep, bool have_ref,
+                             c2dv_planes *out_planes)
+{
+    c2dv_accel *ac = &dec->accel;
+    bool baseline = (profile == C2DV_PROFILE_BASELINE);
+    uint32_t intra_sizes[C2DV_N_LODS];
+    intra_layer_sizes(intra_sizes);
+    uint32_t n_items = NT * nch;
+
+    int   *item_class = c2dv_alloc(n_items * sizeof(int)); /* 0 skip,1 intra,2 dct,3 raw */
+    uint32_t *item_coef = c2dv_alloc(n_items * sizeof(uint32_t));
+
+    uint32_t max_layers = n_items * C2DV_N_LODS;
+    uint32_t *desc = c2dv_alloc(max_layers * 2 * sizeof(uint32_t));
+    uint32_t *coff = c2dv_alloc(max_layers * sizeof(uint32_t));
+    uint32_t n_layers = 0, coef_total = 0;
+
+    for (uint32_t ti = 0; ti < NT; ti++) {
+        c2dv_br tr; br_init(&tr, in + meta[ti].body_off, meta[ti].body_len);
+        c2dv_tile_mode mode = meta[ti].mode;
+        for (uint32_t c = 0; c < nch; c++) {
+            uint32_t it = ti * nch + c;
+            if (mode == C2DV_MODE_SKIP) { item_class[it] = 0; continue; }
+            item_coef[it] = coef_total;
+            if (mode == C2DV_MODE_INTRA) {
+                item_class[it] = 1;
+                uint32_t off = 0;
+                for (uint32_t l = 0; l < meta[ti].n_layers; l++) {
+                    size_t span = coef_layer_span(&tr);
+                    desc[n_layers*2+0] = meta[ti].body_off + (uint32_t)tr.pos;
+                    desc[n_layers*2+1] = intra_sizes[l];
+                    coff[n_layers]     = coef_total + off;
+                    n_layers++;
+                    tr.pos += span; off += intra_sizes[l];
+                }
+                coef_total += TILE_PIX;
+            } else {
+                item_class[it] = (mode == C2DV_MODE_RAW) ? 3 : 2;
+                size_t span = coef_layer_span(&tr);
+                desc[n_layers*2+0] = meta[ti].body_off + (uint32_t)tr.pos;
+                desc[n_layers*2+1] = TILE_PIX;
+                coff[n_layers]     = coef_total;
+                n_layers++;
+                tr.pos += span;
+                coef_total += TILE_PIX;
+            }
+        }
+    }
+
+    int32_t *coef = c2dv_alloc((size_t)(coef_total ? coef_total : 1) * sizeof(int32_t));
+    if (coef_total) memset(coef, 0, (size_t)coef_total * sizeof(int32_t));
+    if (n_layers)
+        accel_rans_decode_batch(ac, in, in_len, desc, coff, n_layers,
+                                coef, coef_total);
+
+    float *recon = c2dv_alloc((size_t)n_items * TILE_PIX * sizeof(float));
+    uint32_t *wav_idx = c2dv_alloc(n_items * sizeof(uint32_t));
+    uint32_t *dct_idx = c2dv_alloc(n_items * sizeof(uint32_t));
+    uint32_t n_wav = 0, n_dct = 0;
+    for (uint32_t it = 0; it < n_items; it++) {
+        float *slot = recon + (size_t)it * TILE_PIX;
+        const int32_t *ic = coef + item_coef[it];
+        switch (item_class[it]) {
+            case 1: intra_dequantize(ic, qstep, slot); wav_idx[n_wav++] = it; break;
+            case 2: dct_dequantize_to_spatial(ic, qstep, slot); dct_idx[n_dct++] = it; break;
+            case 3: for (uint32_t i = 0; i < TILE_PIX; i++) slot[i] = dequantize_one(ic[i], qstep); break;
+            default: break;
+        }
+    }
+
+    if (n_wav) {
+        float *buf = c2dv_alloc((size_t)n_wav * TILE_PIX * sizeof(float));
+        for (uint32_t k = 0; k < n_wav; k++)
+            memcpy(buf + (size_t)k*TILE_PIX, recon + (size_t)wav_idx[k]*TILE_PIX, TILE_PIX*sizeof(float));
+        accel_dwt_inverse(ac, buf, n_wav, baseline, C2DV_N_DWT_LEVELS);
+        for (uint32_t k = 0; k < n_wav; k++)
+            memcpy(recon + (size_t)wav_idx[k]*TILE_PIX, buf + (size_t)k*TILE_PIX, TILE_PIX*sizeof(float));
+        c2dv_free(buf);
+    }
+    if (n_dct) {
+        float *buf = c2dv_alloc((size_t)n_dct * TILE_PIX * sizeof(float));
+        for (uint32_t k = 0; k < n_dct; k++)
+            memcpy(buf + (size_t)k*TILE_PIX, recon + (size_t)dct_idx[k]*TILE_PIX, TILE_PIX*sizeof(float));
+        accel_dct_inverse(ac, buf, n_dct);
+        for (uint32_t k = 0; k < n_dct; k++)
+            memcpy(recon + (size_t)dct_idx[k]*TILE_PIX, buf + (size_t)k*TILE_PIX, TILE_PIX*sizeof(float));
+        c2dv_free(buf);
+    }
+
+#if defined(C2DV_HAVE_OPENMP)
+    #pragma omp parallel for schedule(static)
+#endif
+    for (uint32_t it = 0; it < n_items; it++) {
+        uint32_t ti = it / nch, c = it % nch;
+        uint32_t tx = ti % TX, ty = ti / TX;
+        float *slot = recon + (size_t)it * TILE_PIX;
+        float out[TILE_PIX];
+        c2dv_tile_mode mode = meta[ti].mode;
+        if (mode == C2DV_MODE_SKIP) {
+            if (have_ref) mc_predict(dec->refs.ref[0].plane[c], pw, ph, tx, ty, 0, 0, out);
+            else memset(out, 0, sizeof(out));
+        } else if (mode == C2DV_MODE_INTRA) {
+            memcpy(out, slot, sizeof(out));
+        } else {
+            if (have_ref) {
+                float pred[TILE_PIX];
+                int mvx = (mode == C2DV_MODE_INTER) ? meta[ti].mv_dx : 0;
+                int mvy = (mode == C2DV_MODE_INTER) ? meta[ti].mv_dy : 0;
+                mc_predict(dec->refs.ref[0].plane[c], pw, ph, tx, ty, mvx, mvy, pred);
+                for (uint32_t i = 0; i < TILE_PIX; i++) out[i] = pred[i] + slot[i];
+            } else {
+                memcpy(out, slot, sizeof(out));
+            }
+        }
+        tile_store(out_planes->plane[c], pw, ph, tx, ty, out);
+    }
+
+    c2dv_free(item_class); c2dv_free(item_coef);
+    c2dv_free(desc); c2dv_free(coff); c2dv_free(coef);
+    c2dv_free(recon); c2dv_free(wav_idx); c2dv_free(dct_idx);
+}
+
 /* ---- frame decode -------------------------------------------------------- */
 
 static void decode_frame(c2dv_decoder *dec, const uint8_t *in, size_t in_len,
@@ -2161,6 +2328,20 @@ static void decode_frame(c2dv_decoder *dec, const uint8_t *in, size_t in_len,
 
     uint8_t max_lod = dec->cfg.max_lod;
     if (max_lod > C2DV_N_DWT_LEVELS) max_lod = C2DV_N_DWT_LEVELS;
+
+    /* Fully batched GPU decode (full-res only; LOD-capped decode varies per-tile
+     * layer counts and uses the CPU path). One rANS dispatch + batched inverse
+     * transforms instead of a per-tile dispatch storm. */
+    if (accel_can_batch_rans(&dec->accel) && max_lod == 0) {
+        decode_frame_gpu(dec, in, in_len, meta, NT, TX, nch, pw, ph, profile,
+                         qstep, have_ref, out_planes);
+        for (uint32_t c = 0; c < nch; c++)
+            memcpy(dec->refs.ref[0].plane[c], out_planes->plane[c],
+                   (size_t)pw * ph * sizeof(float));
+        dec->refs.valid[0] = true;
+        c2dv_free(meta);
+        return;
+    }
 
     /* Tiles are independently decodable (each body located via the directory),
      * so the loop parallelizes across tiles. GPU accel shares one device context
