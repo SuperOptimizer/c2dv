@@ -34,6 +34,9 @@
 #if defined(__ARM_NEON)
 #include <arm_neon.h>               /* NEON intrinsics (SAD, etc.) */
 #endif
+#ifdef C2DV_ENTROPY_STATS
+double g_es_syms=0, g_es_zeros=0, g_es_bits=0, g_es_esc=0, g_es_freqtab=0;
+#endif
 
 /* ------------------------------------------------------------------------- *
  * GPU offload dispatch.
@@ -625,7 +628,10 @@ static inline uint8_t rans_dec_advance(rans_dec *d, uint32_t lane,
 /* ---- frequency-table (de)serialization ----------------------------------- */
 
 /* Serialize a normalized freq table: count of nonzero entries, then
- * (symbol, freq-as-leb) pairs. Compact for the typically-sparse coef alphabet. */
+ * (symbol, freq-as-u16) pairs. (Tried LEB128-delta compaction — only 1-3% at
+ * real operating points and it breaks the shared GPU rANS freq-table parsers;
+ * the entropy is already near-optimal per the 98%-zeros/0.094-b/coef diagnostic,
+ * so the RD lever is RDOQ/quant, not freq-table bytes. Kept the simple format.) */
 static void rans_write_freqs(c2dv_bw *w, const uint32_t *freq, uint32_t n)
 {
     uint32_t nz = 0;
@@ -1154,6 +1160,31 @@ static inline int32_t quantize_one(float v, float step)
     return s * m;
 }
 
+/* Rate-distortion-optimized quantize of one coefficient. Plain quantize_one
+ * rounds toward zero (dead-zone); RDOQ instead picks the level m in {0, mlo,
+ * mlo+1} that minimizes D + lambda*R, where D is the squared reconstruction
+ * error (matching dequantize_one's +0.375 centroid) and R is a cheap bit-rate
+ * proxy for the symbol. Encoder-only: the decoder is unchanged. lambda scales
+ * with step^2 (standard high-rate RDO relation). Returns the signed level. */
+static inline int32_t quantize_one_rdoq(float v, float step, float lambda)
+{
+    float a = fabsf(v);
+    int32_t mlo = (int32_t)(a / step);          /* round-toward-zero level */
+    int32_t sgn = (v < 0.0f) ? -1 : 1;
+    /* Rate proxy (bits): 0 is cheap; a nonzero level costs a significance bit
+     * plus ~log2 of its magnitude (zigzag/escape grow with level). */
+    float lam = lambda * step * step;
+    float best_cost = 1e30f; int32_t best_m = 0;
+    for (int32_t m = (mlo > 0 ? mlo - 1 : 0); m <= mlo + 1; m++) {
+        float recon = (m == 0) ? 0.0f : ((float)m + 0.375f) * step;
+        float d = a - recon; d = d * d;
+        float r = (m == 0) ? 0.0f : (1.5f + log2f((float)m + 1.0f));
+        float cost = d + lam * r;
+        if (cost < best_cost) { best_cost = cost; best_m = m; }
+    }
+    return sgn * best_m;
+}
+
 /* Dequantize with Laplacian-centroid reconstruction bias. */
 static inline float dequantize_one(int32_t q, float step)
 {
@@ -1506,6 +1537,19 @@ static void encode_coef_layer(c2dv_bw *w, const int32_t *coef, uint32_t n,
     rans_sym sym[C2DV_ALPHABET];
     rans_cum_from_freq(freq, C2DV_ALPHABET, sym);
 
+#ifdef C2DV_ENTROPY_STATS
+    /* Env-gated accounting: total syms, zeros, ideal entropy, escapes. */
+    if (getenv("C2DV_ENTROPY_STATS")) {
+        extern double g_es_syms, g_es_zeros, g_es_bits, g_es_esc, g_es_freqtab;
+        double b = 0; for (uint32_t i=0;i<C2DV_ALPHABET;i++){ if(!hist[i])continue;
+            double p=(double)hist[i]/n; b += -(double)hist[i]*log2(p); }
+        g_es_syms += n; g_es_zeros += hist[0]; g_es_bits += b;
+        g_es_esc += hist[C2DV_ESCAPE];
+        uint32_t nz=0; for(uint32_t i=0;i<C2DV_ALPHABET;i++) if(freq[i])nz++;
+        g_es_freqtab += 1 + nz*3; /* freq-table bytes per layer */
+    }
+#endif
+
     /* Freq table. */
     rans_write_freqs(w, freq, C2DV_ALPHABET);
 
@@ -1792,17 +1836,31 @@ int c2dv_test_gpn_dct_blas(float *tiles, int n_tiles, int N, int inverse) {
 /* Quantize a Mallat-packed plane into per-subband int32 coefficients, grouped
  * by LOD layer. coef_out is TILE_PIX int32. Returns nothing; layout matches the
  * subband enumeration so the decoder can reverse it. */
+/* RDOQ strength (0 = plain dead-zone, the default). Measured on the RD bench:
+ * the simple D+lambda*R quantizer does NOT beat the dead-zone's RD curve (at
+ * matched bpp the PSNR is the same — it only moves along the curve, because the
+ * +0.375 centroid dead-zone is already near-optimal and the cheap rate proxy
+ * can't model the real context-dependent rANS cost). Left off; env C2DV_RDOQ
+ * can re-enable for experiments. */
+static float gpn_rdoq_lambda(void)
+{
+    const char *e = getenv("C2DV_RDOQ");
+    return e ? (float)atof(e) : 0.0f;
+}
+
 static void intra_quantize(const float *plane, float qstep, int32_t *coef_out)
 {
     subband_rect sb[C2DV_N_SUBBANDS];
     enumerate_subbands(sb, TILE_N, C2DV_N_DWT_LEVELS);
+    float lambda = gpn_rdoq_lambda();
     uint32_t out = 0;
     for (int b = 0; b < (int)C2DV_N_SUBBANDS; b++) {
         float step = qstep * subband_weight(b);
         for (int y = 0; y < sb[b].h; y++)
             for (int x = 0; x < sb[b].w; x++) {
                 float v = plane[(size_t)(sb[b].y + y) * TILE_N + (sb[b].x + x)];
-                coef_out[out++] = quantize_one(v, step);
+                coef_out[out++] = lambda > 0.0f ? quantize_one_rdoq(v, step, lambda)
+                                                : quantize_one(v, step);
             }
     }
     C2DV_ASSERT(out == TILE_PIX);
@@ -2299,29 +2357,67 @@ static void refbuf_free(c2dv_refbuf *rb)
 
 /* Motion-compensated prediction of a tile from reference plane `ref` at integer
  * offset (dx,dy). Edge-clamped. */
+/* Motion compensation. dx/dy are in HALF-PEL units: the integer part is the
+ * pixel offset, the low bit selects a half-pixel phase interpolated bilinearly
+ * from the reference. Half-pel MC roughly halves the INTER residual energy of
+ * sub-pixel motion (a standard ~0.5-1.5 dB / bitrate win). Integer MVs (low bits
+ * 0) take the fast memcpy path; the same routine serves encoder and decoder. */
+static inline float mc_sample(const float *ref, uint32_t pw, uint32_t ph,
+                              int sx, int sy)
+{
+    if (sx < 0) sx = 0; else if (sx >= (int)pw) sx = (int)pw - 1;
+    if (sy < 0) sy = 0; else if (sy >= (int)ph) sy = (int)ph - 1;
+    return ref[(size_t)sy * pw + sx];
+}
+
 static void mc_predict(const float *ref, uint32_t pw, uint32_t ph,
                        uint32_t tx, uint32_t ty, int dx, int dy, float *pred)
 {
-    int ox = (int)(tx * TILE_N) + dx;
-    int oy = (int)(ty * TILE_N) + dy;
-    /* Fast path: the whole gathered region is in-bounds — no per-pixel clamp,
-     * so the inner copy vectorizes. This is the common case (interior tiles,
-     * small MVs). */
-    if (ox >= 0 && oy >= 0 && ox + TILE_N <= (int)pw && oy + TILE_N <= (int)ph) {
+    int ix = dx >> 1, iy = dy >> 1;          /* integer-pel part (floor) */
+    int fx = dx & 1, fy = dy & 1;            /* half-pel phase 0/1 */
+    int ox = (int)(tx * TILE_N) + ix;
+    int oy = (int)(ty * TILE_N) + iy;
+
+    if (!fx && !fy) {
+        /* Integer-pel: fast path (vectorizable memcpy when fully in-bounds). */
+        if (ox >= 0 && oy >= 0 && ox + TILE_N <= (int)pw && oy + TILE_N <= (int)ph) {
+            for (int y = 0; y < TILE_N; y++)
+                memcpy(pred + (size_t)y * TILE_N,
+                       ref + (size_t)(oy + y) * pw + ox, TILE_N * sizeof(float));
+            return;
+        }
         for (int y = 0; y < TILE_N; y++)
-            memcpy(pred + (size_t)y * TILE_N,
-                   ref + (size_t)(oy + y) * pw + ox, TILE_N * sizeof(float));
+            for (int x = 0; x < TILE_N; x++)
+                pred[y * TILE_N + x] = mc_sample(ref, pw, ph, ox + x, oy + y);
         return;
     }
-    for (int y = 0; y < TILE_N; y++) {
-        int sy = oy + y;
-        if (sy < 0) sy = 0; else if (sy >= (int)ph) sy = (int)ph - 1;
-        for (int x = 0; x < TILE_N; x++) {
-            int sx = ox + x;
-            if (sx < 0) sx = 0; else if (sx >= (int)pw) sx = (int)pw - 1;
-            pred[y * TILE_N + x] = ref[(size_t)sy * pw + sx];
+
+    /* Half-pel: bilinear blend of the 1/2/4 taps selected by (fx,fy). In-bounds
+     * fast path avoids per-sample clamp. */
+    bool inb = ox >= 0 && oy >= 0 && ox + TILE_N + 1 <= (int)pw
+                                  && oy + TILE_N + 1 <= (int)ph;
+    if (inb) {
+        for (int y = 0; y < TILE_N; y++) {
+            const float *r0 = ref + (size_t)(oy + y) * pw + ox;
+            const float *r1 = r0 + (fy ? pw : 0);
+            for (int x = 0; x < TILE_N; x++) {
+                float a = r0[x], b = r0[x + fx];
+                float c = r1[x], d = r1[x + fx];
+                pred[y * TILE_N + x] = 0.25f * ((a + b) + (c + d));
+                /* when fx=0: b==a, when fy=0: c==a,d==b => degenerates correctly:
+                 * fx=0,fy=1 -> 0.25*(2a+2c)=0.5(a+c); fx=1,fy=0 -> 0.5(a+b). */
+            }
         }
+        return;
     }
+    for (int y = 0; y < TILE_N; y++)
+        for (int x = 0; x < TILE_N; x++) {
+            float a = mc_sample(ref, pw, ph, ox + x,      oy + y);
+            float b = mc_sample(ref, pw, ph, ox + x + fx, oy + y);
+            float c = mc_sample(ref, pw, ph, ox + x,      oy + y + fy);
+            float d = mc_sample(ref, pw, ph, ox + x + fx, oy + y + fy);
+            pred[y * TILE_N + x] = 0.25f * ((a + b) + (c + d));
+        }
 }
 
 
@@ -2383,26 +2479,37 @@ static inline float mc_sad_at(const float *cur_tile, const float *ref, uint32_t 
     return mc_sad_step(cur_tile, ref, pw, ph, tx, ty, dx, dy, limit, 1);
 }
 
-/* Small diamond integer-pel motion search on the luma plane around a seed MV.
- * Returns best (dx,dy) and writes the best SAD. search_range in pixels. */
+/* SAD against a half-pel motion-compensated prediction (hdx/hdy in half-pel
+ * units). Builds the bilinear prediction then sums |cur - pred|. Used only for
+ * the 8-neighbour half-pel refinement (small, after integer search). */
+static float mc_sad_halfpel(const float *cur_tile, const float *ref, uint32_t pw,
+                            uint32_t ph, uint32_t tx, uint32_t ty, int hdx, int hdy)
+{
+    static _Thread_local float pred[TILE_PIX];
+    mc_predict(ref, pw, ph, tx, ty, hdx, hdy, pred);
+    float s = 0.0f;
+    for (int i = 0; i < TILE_PIX; i++) s += fabsf(cur_tile[i] - pred[i]);
+    return s;
+}
+
+/* Diamond integer-pel search + half-pel refinement on the luma plane around a
+ * seed MV. seed_dx/dy and best_dx/dy are in HALF-PEL units; range is in pixels.
+ * Returns best half-pel MV and the (integer-grid) best SAD. */
 static void mc_search(const float *cur_tile, const float *ref, uint32_t pw,
                       uint32_t ph, uint32_t tx, uint32_t ty,
                       int seed_dx, int seed_dy, int range,
                       int *best_dx, int *best_dy, float *best_sad)
 {
-    int bdx = seed_dx, bdy = seed_dy;
+    /* Integer-pel diamond first (work in pixel units = half-pel >> 1). */
+    int bdx = seed_dx >> 1, bdy = seed_dy >> 1;
     float bsad = mc_sad_at(cur_tile, ref, pw, ph, tx, ty, bdx, bdy, 1e30f);
 
-    /* Early-accept: if the seed prediction is already near-perfect, the diamond
-     * search won't improve it meaningfully — skip it. (Common when the global MV
-     * already explains a tile's motion.) Threshold = avg |diff| < 0.75. */
     if (bsad < (float)TILE_PIX * 0.75f) {
-        *best_dx = bdx; *best_dy = bdy; *best_sad = bsad;
+        /* Already near-perfect — accept at integer pel (no refine needed). */
+        *best_dx = bdx * 2; *best_dy = bdy * 2; *best_sad = bsad;
         return;
     }
 
-    /* Search with row-subsampled SAD (2x faster, accurate enough to rank
-     * candidates); bsad here is an estimate. */
     float bsad_est = mc_sad_step(cur_tile, ref, pw, ph, tx, ty, bdx, bdy, 1e30f, 2);
     int step = range;
     while (step >= 1) {
@@ -2418,9 +2525,20 @@ static void mc_search(const float *cur_tile, const float *ref, uint32_t pw,
         }
         if (bdx == cx && bdy == cy) step /= 2;
     }
-    /* Full SAD for the chosen MV (used by the mode decision). */
-    *best_dx = bdx; *best_dy = bdy;
-    *best_sad = mc_sad_at(cur_tile, ref, pw, ph, tx, ty, bdx, bdy, 1e30f);
+
+    /* Half-pel refinement: test the 8 half-pel neighbours around the integer
+     * winner; keep whichever (incl. the integer point) has the lowest full SAD. */
+    int hdx = bdx * 2, hdy = bdy * 2;
+    float bh = mc_sad_at(cur_tile, ref, pw, ph, tx, ty, bdx, bdy, 1e30f);
+    const int hx[8] = { -1, 1, 0, 0, -1, 1, -1, 1 };
+    const int hy[8] = { 0, 0, -1, 1, -1, -1, 1, 1 };
+    int bestx = hdx, besty = hdy;
+    for (int k = 0; k < 8; k++) {
+        int nx = hdx + hx[k], ny = hdy + hy[k];
+        float sad = mc_sad_halfpel(cur_tile, ref, pw, ph, tx, ty, nx, ny);
+        if (sad < bh) { bh = sad; bestx = nx; besty = ny; }
+    }
+    *best_dx = bestx; *best_dy = besty; *best_sad = bh;
 }
 
 /* Estimate a whole-frame global motion vector by searching the luma plane on a
@@ -2551,10 +2669,11 @@ static c2dv_tile_mode decide_tile_mode(
     const float skip_thresh = (float)TILE_PIX * 1.5f; /* avg |diff| < 1.5 */
     if (sad0 < skip_thresh) return C2DV_MODE_SKIP;
 
-    /* INTER: search around engine MV (if given) else global MV. */
-    int seed_dx = global_dx, seed_dy = global_dy;
-    if (engine_mv) { seed_dx = engine_mv[0]; seed_dy = engine_mv[1]; }
-    int bdx, bdy; float bsad;
+    /* INTER: search around engine MV (if given) else global MV. Seeds are
+     * integer-pel from the engine/global estimator; mc_search wants half-pel. */
+    int seed_dx = global_dx * 2, seed_dy = global_dy * 2;
+    if (engine_mv) { seed_dx = engine_mv[0] * 2; seed_dy = engine_mv[1] * 2; }
+    int bdx, bdy; float bsad;  /* returned in half-pel units */
     mc_search(cur_luma_tile, ref_luma, pw, ph, tx, ty, seed_dx, seed_dy, 24,
               &bdx, &bdy, &bsad);
 
