@@ -92,7 +92,7 @@ static bool accel_can_encode(const c2dv_accel *a) { return a && a->vk; }
 /* Frame-level batched rANS: the only granularity at which GPU rANS pays off
  * (one dispatch for all of a frame's layers, ~690x faster than per-layer). */
 static bool accel_can_batch_rans(const c2dv_accel *a) { return accel_active(a); }
-static size_t accel_rans_encode_batch(c2dv_accel *a, const int32_t *coef,
+[[maybe_unused]] static size_t accel_rans_encode_batch(c2dv_accel *a, const int32_t *coef,
                                       size_t coef_count, const uint32_t *idesc,
                                       uint32_t n_layers, uint8_t *out,
                                       size_t out_cap, uint32_t *body_off,
@@ -1754,6 +1754,14 @@ static void mc_search(const float *cur_tile, const float *ref, uint32_t pw,
 {
     int bdx = seed_dx, bdy = seed_dy;
     float bsad = mc_sad_at(cur_tile, ref, pw, ph, tx, ty, bdx, bdy, 1e30f);
+
+    /* Early-accept: if the seed prediction is already near-perfect, the diamond
+     * search won't improve it meaningfully — skip it. (Common when the global MV
+     * already explains a tile's motion.) Threshold = avg |diff| < 0.75. */
+    if (bsad < (float)TILE_PIX * 0.75f) {
+        *best_dx = bdx; *best_dy = bdy; *best_sad = bsad;
+        return;
+    }
 
     int step = range;
     while (step >= 1) {
