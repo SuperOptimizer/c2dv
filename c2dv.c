@@ -63,18 +63,15 @@ static void accel_dwt_forward(c2dv_accel *a, float *tiles, uint32_t n, bool base
     if (a->vk) c2dv_gpu_dwt_forward(a->vk, tiles, n,
                    baseline ? C2DV_GPU_DWT_53 : C2DV_GPU_DWT_97);
 }
-/* These accel entry points exist and are validated (see the GPU/Metal parity
- * tests) but are not yet wired into the DELTA/INTER DCT path: the GPU DCT
- * shader keeps coefficients in spatial position whereas the CPU serializer
- * reorders them block-sequentially, so the DCT path stays on CPU for now (the
- * INTRA wavelet path — the dominant transform cost and the LOD-scalable path —
- * is fully GPU-offloaded on both encode and decode). Wiring DCT is a follow-up. */
-[[maybe_unused]] static void accel_dct_inverse(c2dv_accel *a, float *tiles, uint32_t n)
+/* DCT accel: GPU transforms in place (spatial coef layout); the spatial<->
+ * block-sequential reorder + dead-zone quant is done on CPU around these (see
+ * dct_quantize_from_spatial / dct_dequantize_to_spatial). */
+static void accel_dct_inverse(c2dv_accel *a, float *tiles, uint32_t n)
 {
     if (a->vk) c2dv_gpu_dct_inverse(a->vk, tiles, n);
     else       c2dv_metal_dct_inverse(a->mtl, tiles, n);
 }
-[[maybe_unused]] static void accel_dct_forward(c2dv_accel *a, float *tiles, uint32_t n)
+static void accel_dct_forward(c2dv_accel *a, float *tiles, uint32_t n)
 {
     if (a->vk) c2dv_gpu_dct_forward(a->vk, tiles, n);
 }
@@ -1386,6 +1383,44 @@ static void dct_dequantize(const int32_t *coef, float qstep, float *resid)
         }
 }
 
+/* GPU DCT bridge: the GPU shader transforms in place keeping coefficients in
+ * their spatial (x,y) position, whereas the rANS stream wants block-sequential
+ * order with per-position dead-zone steps. These two helpers convert between a
+ * spatial DCT-coefficient plane and the block-sequential quantized coef array,
+ * applying the same DC=0.5q / AC=q steps as dct_quantize/dequantize. */
+
+/* spatial coefficient plane -> block-sequential quantized coef array */
+static void dct_quantize_from_spatial(const float *coef_plane, float qstep,
+                                      int32_t *coef_out)
+{
+    const int N = C2DV_DCT_SIZE;
+    uint32_t out = 0;
+    for (int by = 0; by < TILE_N; by += N)
+        for (int bx = 0; bx < TILE_N; bx += N)
+            for (int i = 0; i < N * N; i++) {
+                int y = i / N, x = i % N;
+                float v = coef_plane[(size_t)(by + y) * TILE_N + (bx + x)];
+                float step = (i == 0) ? qstep * 0.5f : qstep;
+                coef_out[out++] = quantize_one(v, step);
+            }
+}
+
+/* block-sequential quantized coef array -> spatial dequantized coef plane */
+static void dct_dequantize_to_spatial(const int32_t *coef, float qstep,
+                                      float *coef_plane)
+{
+    const int N = C2DV_DCT_SIZE;
+    uint32_t in = 0;
+    for (int by = 0; by < TILE_N; by += N)
+        for (int bx = 0; bx < TILE_N; bx += N)
+            for (int i = 0; i < N * N; i++) {
+                int y = i / N, x = i % N;
+                float step = (i == 0) ? qstep * 0.5f : qstep;
+                coef_plane[(size_t)(by + y) * TILE_N + (bx + x)] =
+                    dequantize_one(coef[in++], step);
+            }
+}
+
 /* ---- per-channel tile encode --------------------------------------------- */
 
 /* Mode-specific encode of one channel's tile. `cur` is the source tile pixels;
@@ -1441,10 +1476,21 @@ static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
         memcpy(recon, work, TILE_PIX * sizeof(float));
     } else if (mode == C2DV_MODE_DELTA || mode == C2DV_MODE_INTER) {
         for (uint32_t i = 0; i < TILE_PIX; i++) work[i] = cur[i] - pred[i];
-        dct_quantize(work, qstep, coef);
+        if (use_gpu) {
+            /* GPU forward DCT (spatial layout) -> reorder+quantize on CPU. */
+            accel_dct_forward(accel, work, 1);
+            dct_quantize_from_spatial(work, qstep, coef);
+        } else {
+            dct_quantize(work, qstep, coef);
+        }
         encode_coef_layer(w, coef, TILE_PIX, rans_scratch, rans_cap);
         /* Reconstruction = pred + dequantized residual. */
-        dct_dequantize(coef, qstep, work);
+        if (use_gpu) {
+            dct_dequantize_to_spatial(coef, qstep, work);
+            accel_dct_inverse(accel, work, 1);
+        } else {
+            dct_dequantize(coef, qstep, work);
+        }
         for (uint32_t i = 0; i < TILE_PIX; i++) recon[i] = pred[i] + work[i];
     } else { /* RAW: transform-skip, quantize pixels (or residual) directly */
         bool have_pred = (pred != NULL);
@@ -1528,7 +1574,12 @@ static void decode_channel_tile(c2dv_br *r, c2dv_tile_mode mode,
         }
     } else if (mode == C2DV_MODE_DELTA || mode == C2DV_MODE_INTER) {
         decode_coef_layer(r, coef, TILE_PIX);
-        dct_dequantize(coef, qstep, work);
+        if (use_gpu) {
+            dct_dequantize_to_spatial(coef, qstep, work);
+            accel_dct_inverse(accel, work, 1);
+        } else {
+            dct_dequantize(coef, qstep, work);
+        }
         for (uint32_t i = 0; i < TILE_PIX; i++) recon[i] = pred[i] + work[i];
     } else { /* RAW */
         decode_coef_layer(r, coef, TILE_PIX);
