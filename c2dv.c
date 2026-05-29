@@ -1041,6 +1041,15 @@ static void gpn_dct_inv_block(const float *coef, float *out, int N, int si)
     }
 }
 
+/* NOTE: tried a naive boundary-lifting "lapped transform" (3-step lifting
+ * rotation on the 2 samples straddling each block boundary). MEASURED: it
+ * roughly DOUBLED bitrate at lower PSNR (q50 gpn-N16: 1.685bpp/36.85dB ->
+ * 3.561bpp/35.57dB) — a naive boundary butterfly ADDS high-frequency energy
+ * rather than decorrelating it; a correct LOT/TDLT/POT needs a properly designed
+ * orthogonal pre-filter matrix with >1-sample overlap, not guessed lifting
+ * coefficients. Removed. The 9/7 wavelet (MAIN profile) remains the RD leader for
+ * quality; gpn block-DCT is the speed/GPU profile and its blocking is inherent. */
+
 /* Forward-transform a TILE_SIDE x TILE_SIDE plane block-by-block at size N,
  * in place. Coefficients are left in block-raster order (block row-major within
  * the tile, coefficients row-major within each block) — the layout the slotted

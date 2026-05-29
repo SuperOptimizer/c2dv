@@ -130,10 +130,24 @@ static void run(const char *label, c2dv_profile prof, uint8_t blk, uint8_t ent,
     printf("\n");
 }
 
-int main(void){
+int main(int argc, char**argv){
     uint32_t w=1920, h=1080;
     uint8_t *src=malloc((size_t)w*h*4), *dst=malloc((size_t)w*h*4);
-    gen_game(src, w, h);
+    /* C2DV_IMG=path,W,H loads a raw RGBA8 frame (real content) instead of the
+     * synthetic generator — for honest perceptual/chroma/RDOQ measurement. */
+    const char *img = getenv("C2DV_IMG");
+    if (img) {
+        char path[512]; uint32_t iw=0,ih=0;
+        if (sscanf(img, "%511[^,],%u,%u", path, &iw, &ih) == 3 && iw && ih) {
+            FILE *f = fopen(path,"rb");
+            if (f) { w=iw; h=ih; free(src); free(dst);
+                src=malloc((size_t)w*h*4); dst=malloc((size_t)w*h*4);
+                size_t got=fread(src,1,(size_t)w*h*4,f); fclose(f);
+                printf("[loaded real image %s %ux%u, %zu bytes]\n", path, w, h, got);
+            }
+        }
+    } else gen_game(src, w, h);
+    (void)argc;(void)argv;
     printf("=== c2dv RD on game-like 1080p content (budget: 25 Mbit/1080p60) ===\n\n");
     /* What quality do we actually get at the 25 Mbit/1080p60 budget? (rate ctrl) */
     printf("=== AT 25 Mbit budget (capped-VBR), MAIN profile ===\n");
