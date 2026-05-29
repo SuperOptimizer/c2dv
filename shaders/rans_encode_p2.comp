@@ -1,0 +1,109 @@
+#version 450
+/* GPU rANS encode, pass 2 — one workgroup per layer (lane 0 serial). Writes each
+ * layer's complete body, byte-identical to the CPU encode_coef_layer:
+ *   u8 nz; nz*(u8 sym,u16 freq);  u32 rans_len; rans bytes;  u32 esc_len; esc bytes
+ *
+ * The CPU encoder emits rANS bytes forward into a scratch then reverses the
+ * whole region (the decoder reads it forward starting from the final-state
+ * words). We avoid an in-place reversal by writing each emitted byte directly
+ * to its final decode-order slot: emit-order index k lands at offset
+ * (rans_len-1-k) within the rANS region. This yields the identical layout.
+ */
+layout(local_size_x = 1) in;
+
+layout(std430, binding = 0) readonly  buffer Coef    { int  coef[]; };
+layout(std430, binding = 1) readonly  buffer InDesc  { uint idesc[]; };   /* {coef_off, n} */
+layout(std430, binding = 2) readonly  buffer Freqs   { uint ifreq[]; };   /* 65 u32 per layer */
+layout(std430, binding = 3) readonly  buffer BodyOff { uint body_off[]; };/* output byte offset per layer */
+layout(std430, binding = 4) readonly  buffer Sizes   { uint isize[]; };   /* {rans_len, esc_len, nz} */
+layout(std430, binding = 5)           buffer Out     { uint obytes4[]; }; /* output as u32 words */
+
+layout(push_constant) uniform Push { uint n_layers; } pc;
+
+const uint PROB_BITS = 12u;
+const uint M = 4096u;
+const uint L = (1u << 23);
+const uint NSTATES = 4u;
+const uint ALPHABET = 65u;
+const uint ESCAPE = 64u;
+
+uint zigzag(int v) { return (uint(v) << 1) ^ uint(v >> 31); }
+
+void wrbyte(uint byte_index, uint val) {
+    uint w = byte_index >> 2;
+    uint sh = (byte_index & 3u) * 8u;
+    atomicAnd(obytes4[w], ~(0xffu << sh));
+    atomicOr (obytes4[w], (val & 0xffu) << sh);
+}
+
+void main() {
+    uint layer = gl_GlobalInvocationID.x;
+    if (layer >= pc.n_layers) return;
+    uint co = idesc[layer*2u + 0u];
+    uint n  = idesc[layer*2u + 1u];
+    uint rans_len = isize[layer*3u + 0u];
+    uint esc_len  = isize[layer*3u + 1u];
+    uint nz       = isize[layer*3u + 2u];
+    uint outp = body_off[layer];
+
+    uint freq[ALPHABET]; uint cum[ALPHABET];
+    uint c = 0u;
+    for (uint i = 0u; i < ALPHABET; i++) { freq[i] = ifreq[layer*ALPHABET + i]; cum[i] = c; c += freq[i]; }
+
+    /* ---- freq table ---- */
+    wrbyte(outp, nz); outp += 1u;
+    for (uint i = 0u; i < ALPHABET; i++) {
+        if (freq[i] == 0u) continue;
+        wrbyte(outp, i); outp += 1u;
+        wrbyte(outp, freq[i] & 0xffu); outp += 1u;
+        wrbyte(outp, (freq[i] >> 8u) & 0xffu); outp += 1u;
+    }
+
+    /* ---- rans_len prefix ---- */
+    wrbyte(outp+0u,  rans_len & 0xffu);
+    wrbyte(outp+1u, (rans_len>>8u)&0xffu);
+    wrbyte(outp+2u, (rans_len>>16u)&0xffu);
+    wrbyte(outp+3u, (rans_len>>24u)&0xffu);
+    outp += 4u;
+    uint rans_start = outp;
+
+    /* ---- rANS encode (reverse symbol order); write each emitted byte to its
+     * final decode-order slot rans_start + (rans_len-1-k). ---- */
+    uint st[4];
+    for (uint i = 0u; i < NSTATES; i++) st[i] = L;
+    uint k = 0u; /* emit-order counter */
+    for (uint ii = 0u; ii < n; ii++) {
+        uint i = n - 1u - ii;
+        uint z = zigzag(coef[co + i]);
+        uint sym = (z < ESCAPE) ? z : ESCAPE;
+        uint f = freq[sym]; uint cu = cum[sym];
+        uint lane = i & 3u;
+        uint x = st[lane];
+        uint x_max = ((L >> PROB_BITS) << 8u) * f;
+        while (x >= x_max) { wrbyte(rans_start + (rans_len-1u-k), x & 0xffu); k += 1u; x >>= 8u; }
+        st[lane] = ((x / f) << PROB_BITS) + (x % f) + cu;
+    }
+    /* flush states in reverse lane order, 4 bytes LE each (same emit path) */
+    for (uint l = 0u; l < NSTATES; l++) {
+        uint lane = NSTATES - 1u - l;
+        uint x = st[lane];
+        wrbyte(rans_start + (rans_len-1u-k), x & 0xffu);        k += 1u;
+        wrbyte(rans_start + (rans_len-1u-k), (x>>8u)&0xffu);    k += 1u;
+        wrbyte(rans_start + (rans_len-1u-k), (x>>16u)&0xffu);   k += 1u;
+        wrbyte(rans_start + (rans_len-1u-k), (x>>24u)&0xffu);   k += 1u;
+    }
+
+    /* ---- esc stream ---- */
+    uint ep = rans_start + rans_len;
+    wrbyte(ep+0u,  esc_len & 0xffu);
+    wrbyte(ep+1u, (esc_len>>8u)&0xffu);
+    wrbyte(ep+2u, (esc_len>>16u)&0xffu);
+    wrbyte(ep+3u, (esc_len>>24u)&0xffu);
+    ep += 4u;
+    for (uint i = 0u; i < n; i++) {
+        uint z = zigzag(coef[co + i]);
+        if (z < ESCAPE) continue;
+        uint ov = z - ESCAPE;
+        do { uint b = ov & 0x7fu; ov >>= 7u; if (ov != 0u) b |= 0x80u; wrbyte(ep, b); ep += 1u; } while (ov != 0u);
+    }
+}

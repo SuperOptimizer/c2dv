@@ -1,0 +1,110 @@
+#version 450
+/* GPU rANS encode, pass 1 — one workgroup per layer (lane 0 does the serial
+ * bookkeeping). Computes, for each coefficient layer:
+ *   - the 65-symbol histogram (from int32 coefficients via zigzag/escape)
+ *   - normalized frequencies (sum == 4096), matching CPU rans_normalize exactly
+ *   - the escape (LEB128 overflow) byte count
+ *   - the rANS payload byte count (by running a size-only encode pass)
+ * Writes per-layer freqs (65 u32) and computed sizes. The host then prefix-sums
+ * the sizes to assign output offsets for pass 2.
+ */
+#extension GL_ARB_gpu_shader_int64 : require
+
+layout(local_size_x = 1) in;
+
+layout(std430, binding = 0) readonly  buffer Coef   { int  coef[]; };
+layout(std430, binding = 1) readonly  buffer InDesc { uint idesc[]; }; /* {coef_off, n} per layer */
+layout(std430, binding = 2) writeonly buffer Freqs  { uint ofreq[]; }; /* 65 u32 per layer */
+layout(std430, binding = 3) writeonly buffer Sizes  { uint osize[]; }; /* {rans_len, esc_len, freq_nz} per layer */
+
+layout(push_constant) uniform Push { uint n_layers; } pc;
+
+const uint PROB_BITS = 12u;
+const uint M    = 4096u;
+const uint L    = (1u << 23);
+const uint NSTATES = 4u;
+const uint ALPHABET = 65u;
+const uint ESCAPE = 64u;
+
+uint zigzag(int v) { return (uint(v) << 1) ^ uint(v >> 31); }
+
+void main() {
+    uint layer = gl_GlobalInvocationID.x;
+    if (layer >= pc.n_layers) return;
+    uint co = idesc[layer*2u + 0u];
+    uint n  = idesc[layer*2u + 1u];
+
+    uint hist[ALPHABET];
+    for (uint i = 0u; i < ALPHABET; i++) hist[i] = 0u;
+    uint esc_bytes = 0u;
+    for (uint i = 0u; i < n; i++) {
+        uint z = zigzag(coef[co + i]);
+        if (z < ESCAPE) { hist[z] += 1u; }
+        else {
+            hist[ESCAPE] += 1u;
+            uint ov = z - ESCAPE;
+            do { esc_bytes += 1u; ov >>= 7u; } while (ov != 0u);
+        }
+    }
+
+    /* ---- normalize to sum M (mirror CPU rans_normalize) ---- */
+    uint freq[ALPHABET];
+    uint total = 0u;
+    for (uint i = 0u; i < ALPHABET; i++) total += hist[i];
+    if (total == 0u) {
+        for (uint i = 0u; i < ALPHABET; i++) freq[i] = 0u;
+        freq[0] = M;
+    } else {
+        uint sum = 0u; uint max_i = 0u; uint max_f = 0u;
+        for (uint i = 0u; i < ALPHABET; i++) {
+            if (hist[i] == 0u) { freq[i] = 0u; continue; }
+            uint f = uint((uint64_t(hist[i]) * M + total/2u) / total);
+            if (f == 0u) f = 1u;
+            if (f > M) f = M;
+            freq[i] = f; sum += f;
+            if (f > max_f) { max_f = f; max_i = i; }
+        }
+        if (sum != M) {
+            int diff = int(M) - int(sum);
+            if (int(freq[max_i]) + diff < 1) {
+                int need = diff;
+                for (uint i = 0u; i < ALPHABET && need != 0; i++) {
+                    if (freq[i] == 0u) continue;
+                    int can = need > 0 ? need : -int(freq[i] - 1u);
+                    freq[i] = uint(int(freq[i]) + can);
+                    need -= can;
+                }
+            } else {
+                freq[max_i] = uint(int(freq[max_i]) + diff);
+            }
+        }
+    }
+
+    uint cum[ALPHABET];
+    uint c = 0u; uint nz = 0u;
+    for (uint i = 0u; i < ALPHABET; i++) { cum[i] = c; c += freq[i]; if (freq[i] != 0u) nz += 1u; ofreq[layer*ALPHABET + i] = freq[i]; }
+
+    /* ---- size-only rANS pass (reverse), counting emitted bytes ---- */
+    uint st[4];
+    for (uint i = 0u; i < NSTATES; i++) st[i] = L;
+    uint emitted = 0u;
+    /* iterate symbols in reverse */
+    for (uint ii = 0u; ii < n; ii++) {
+        uint i = n - 1u - ii;
+        uint z = zigzag(coef[co + i]);
+        uint sym = (z < ESCAPE) ? z : ESCAPE;
+        uint f = freq[sym]; uint cu = cum[sym];
+        uint lane = i & 3u;
+        uint x = st[lane];
+        uint x_max = ((L >> PROB_BITS) << 8u) * f;
+        while (x >= x_max) { emitted += 1u; x >>= 8u; }
+        st[lane] = ((x / f) << PROB_BITS) + (x % f) + cu;
+    }
+    /* final state flush: 4 bytes per lane */
+    emitted += NSTATES * 4u;
+
+    /* layer body = freq table + 4 (rans_len) + rans bytes + 4 (esc_len) + esc */
+    osize[layer*3u + 0u] = emitted;     /* rans payload length */
+    osize[layer*3u + 1u] = esc_bytes;   /* escape stream length */
+    osize[layer*3u + 2u] = nz;          /* nonzero freq entries */
+}

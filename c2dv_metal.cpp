@@ -16,6 +16,8 @@ void c2dv_metal_dwt_inverse(c2dv_metal *m, float *t, uint32_t n, c2dv_metal_wave
 void c2dv_metal_dct_inverse(c2dv_metal *m, float *t, uint32_t n) { (void)m;(void)t;(void)n; }
 void c2dv_metal_dequantize(c2dv_metal *m, const int32_t *c, float *t, uint32_t n, uint32_t l, float q) { (void)m;(void)c;(void)t;(void)n;(void)l;(void)q; }
 void c2dv_metal_motion_comp(c2dv_metal *m, const float *r, uint32_t pw, uint32_t ph, const int32_t *meta, uint32_t n, float *p) { (void)m;(void)r;(void)pw;(void)ph;(void)meta;(void)n;(void)p; }
+void c2dv_metal_rans_decode(c2dv_metal *m, const uint8_t *b, size_t bl, const uint32_t *d, const uint32_t *co, uint32_t n, int32_t *c, size_t cc) { (void)m;(void)b;(void)bl;(void)d;(void)co;(void)n;(void)c;(void)cc; }
+size_t c2dv_metal_rans_encode(c2dv_metal *m, const int32_t *c, size_t cc, const uint32_t *d, uint32_t n, uint8_t *o, size_t oc, uint32_t *bo, uint32_t *bl) { (void)m;(void)c;(void)cc;(void)d;(void)n;(void)o;(void)oc;(void)bo;(void)bl; return 0; }
 }
 
 #else /* C2DV_HAVE_METAL */
@@ -31,9 +33,11 @@ void c2dv_metal_motion_comp(c2dv_metal *m, const float *r, uint32_t pw, uint32_t
 
 static const int TILE_FLOATS = 128 * 128;
 
-enum { K_DWT97_INV, K_DWT53_INV, K_DCT8_INV, K_DEQUANT, K_MC, K_COUNT };
+enum { K_DWT97_INV, K_DWT53_INV, K_DCT8_INV, K_DEQUANT, K_MC,
+       K_RANS_DEC, K_RANS_ENC_P1, K_RANS_ENC_P2, K_COUNT };
 static const char *k_names[K_COUNT] = {
-    "dwt97_inverse", "dwt53_inverse", "dct8_inverse", "dequantize", "motion_comp"
+    "dwt97_inverse", "dwt53_inverse", "dct8_inverse", "dequantize", "motion_comp",
+    "rans_decode", "rans_enc_p1", "rans_enc_p2"
 };
 
 struct c2dv_metal {
@@ -173,6 +177,78 @@ extern "C" void c2dv_metal_motion_comp(c2dv_metal *m, const float *ref_plane,
     dispatch(m, K_MC, bufs, 3, &pc, sizeof(pc), 3, n_tiles, 128, 0);
     memcpy(pred_tiles, pb->contents(), (size_t)n_tiles * TILE_FLOATS * sizeof(float));
     rb->release(); pb->release(); mb->release();
+}
+
+/* ---- GPU rANS ------------------------------------------------------------ */
+
+struct RansPush { uint32_t n_layers; };
+static const uint32_t RANS_ALPHA = 65u;
+
+/* Round a byte count up to a u32 word multiple. */
+static size_t round4(size_t n) { return (n + 3u) & ~(size_t)3u; }
+
+extern "C" void c2dv_metal_rans_decode(c2dv_metal *m, const uint8_t *bytes,
+                                       size_t bytes_len, const uint32_t *desc,
+                                       const uint32_t *coef_off, uint32_t n_layers,
+                                       int32_t *coef, size_t coef_count)
+{
+    MTL::Buffer *bb = mkbuf(m, nullptr, round4(bytes_len));
+    memcpy(bb->contents(), bytes, bytes_len);
+    MTL::Buffer *db = mkbuf(m, desc, (size_t)n_layers * 2 * sizeof(uint32_t));
+    MTL::Buffer *ob = mkbuf(m, coef_off, (size_t)n_layers * sizeof(uint32_t));
+    MTL::Buffer *cb = mkbuf(m, nullptr, coef_count * sizeof(int32_t));
+    MTL::Buffer *bufs[4] = { bb, db, ob, cb };
+    RansPush pc = { n_layers };
+    uint32_t groups = (n_layers + 63u) / 64u;
+    dispatch(m, K_RANS_DEC, bufs, 4, &pc, sizeof(pc), 4, groups, 64, 0);
+    memcpy(coef, cb->contents(), coef_count * sizeof(int32_t));
+    bb->release(); db->release(); ob->release(); cb->release();
+}
+
+extern "C" size_t c2dv_metal_rans_encode(c2dv_metal *m, const int32_t *coef,
+                                         size_t coef_count, const uint32_t *idesc,
+                                         uint32_t n_layers, uint8_t *out,
+                                         size_t out_cap, uint32_t *body_off,
+                                         uint32_t *body_len)
+{
+    MTL::Buffer *cb = mkbuf(m, coef, coef_count * sizeof(int32_t));
+    MTL::Buffer *idb = mkbuf(m, idesc, (size_t)n_layers * 2 * sizeof(uint32_t));
+    MTL::Buffer *fb = mkbuf(m, nullptr, (size_t)n_layers * RANS_ALPHA * sizeof(uint32_t));
+    MTL::Buffer *sb = mkbuf(m, nullptr, (size_t)n_layers * 3 * sizeof(uint32_t));
+    RansPush pc = { n_layers };
+    uint32_t groups = (n_layers + 63u) / 64u;
+
+    /* Pass 1: histogram + normalize + sizes. */
+    MTL::Buffer *p1[4] = { cb, idb, fb, sb };
+    dispatch(m, K_RANS_ENC_P1, p1, 4, &pc, sizeof(pc), 4, groups, 64, 0);
+
+    /* Host: prefix-sum body sizes into offsets. Body = 1 + nz*3 (freq table)
+     * + 4 + rans_len + 4 + esc_len. */
+    const uint32_t *sizes = (const uint32_t *)sb->contents();
+    uint32_t off = 0;
+    uint32_t *boff = (uint32_t *)malloc((size_t)n_layers * sizeof(uint32_t));
+    for (uint32_t i = 0; i < n_layers; i++) {
+        uint32_t rans_len = sizes[i*3+0], esc_len = sizes[i*3+1], nz = sizes[i*3+2];
+        uint32_t blen = 1u + nz*3u + 4u + rans_len + 4u + esc_len;
+        boff[i] = off;
+        if (body_off) body_off[i] = off;
+        if (body_len) body_len[i] = blen;
+        off += blen;
+    }
+    if ((size_t)off > out_cap) { free(boff); cb->release(); idb->release(); fb->release(); sb->release(); return 0; }
+
+    /* Pass 2: write bodies into a zeroed output buffer (atomic byte writes). */
+    MTL::Buffer *bob = mkbuf(m, boff, (size_t)n_layers * sizeof(uint32_t));
+    MTL::Buffer *outb = mkbuf(m, nullptr, round4(off));
+    memset(outb->contents(), 0, round4(off));
+    MTL::Buffer *p2[6] = { cb, idb, fb, bob, sb, outb };
+    dispatch(m, K_RANS_ENC_P2, p2, 6, &pc, sizeof(pc), 6, groups, 64, 0);
+    memcpy(out, outb->contents(), off);
+
+    free(boff);
+    cb->release(); idb->release(); fb->release(); sb->release();
+    bob->release(); outb->release();
+    return off;
 }
 
 #endif /* C2DV_HAVE_METAL */

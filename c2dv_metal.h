@@ -37,6 +37,26 @@ void c2dv_metal_motion_comp(c2dv_metal *m, const float *ref_plane, uint32_t pw,
                             uint32_t ph, const int32_t *meta, uint32_t n_tiles,
                             float *pred_tiles);
 
+/* ---- GPU rANS (batched over independent coefficient layers) ---- */
+
+/* Decode `n_layers` rANS layer bodies in parallel. `bytes` holds all bodies
+ * concatenated; desc[2*i]=byte offset of layer i within `bytes`, desc[2*i+1]=
+ * symbol count; coef_off[i] = output offset into `coef`. Writes int32 coefs.
+ * Byte-identical to the CPU decode_coef_layer. */
+void c2dv_metal_rans_decode(c2dv_metal *m, const uint8_t *bytes, size_t bytes_len,
+                            const uint32_t *desc, const uint32_t *coef_off,
+                            uint32_t n_layers, int32_t *coef, size_t coef_count);
+
+/* Encode `n_layers` coefficient layers in parallel (two GPU passes + a host
+ * prefix-sum). coef holds all layers' int32 coefs; idesc[2*i]=coef offset,
+ * idesc[2*i+1]=symbol count. Writes concatenated layer bodies to `out` and each
+ * layer's body offset/length to body_off[i]/body_len[i]. Returns total bytes,
+ * or 0 if out_cap is too small. Byte-identical to the CPU encode_coef_layer. */
+size_t c2dv_metal_rans_encode(c2dv_metal *m, const int32_t *coef, size_t coef_count,
+                              const uint32_t *idesc, uint32_t n_layers,
+                              uint8_t *out, size_t out_cap,
+                              uint32_t *body_off, uint32_t *body_len);
+
 #ifdef __cplusplus
 }
 #endif

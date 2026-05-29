@@ -404,6 +404,59 @@ static void test_gpu(void)
     c2dv_gpu_free(g);
 }
 
+/* CPU coefficient-layer codec hooks (c2dv built with C2DV_TEST_HOOKS). */
+size_t c2dv_test_cpu_encode_layer(const int32_t *coef, uint32_t n,
+                                  uint8_t *out, size_t out_cap);
+void   c2dv_test_cpu_decode_layer(const uint8_t *in, size_t len, int32_t *coef,
+                                  uint32_t n);
+
+static void test_gpu_rans(void)
+{
+    printf("test: GPU rANS entropy (encode + decode, vs CPU)\n");
+    if (!c2dv_metal_available()) {
+        printf("  (no Metal device — GPU rANS skipped)\n");
+        return;
+    }
+    c2dv_metal *m = c2dv_metal_new();
+    CHECK(m != NULL, "metal context for rANS");
+    if (!m) return;
+
+    uint32_t per = 4096;
+    int32_t *coef = malloc(per * sizeof(int32_t));
+    for (uint32_t i = 0; i < per; i++) {
+        uint32_t r = i * 2654435761u;
+        int v = (r % 5 == 0) ? 0 : (int)(r % 40) - 20;
+        if (r % 97 == 0) v = (int)(r % 2000) - 1000; /* force escapes */
+        coef[i] = v;
+    }
+    size_t cap = per * 8 + 4096;
+    uint8_t *cpu_bytes = malloc(cap), *gpu_bytes = malloc(cap);
+    size_t cpu_len = c2dv_test_cpu_encode_layer(coef, per, cpu_bytes, cap);
+    uint32_t idesc[2] = { 0, per }, boff, blen;
+    size_t gpu_len = c2dv_metal_rans_encode(m, coef, per, idesc, 1, gpu_bytes,
+                                            cap, &boff, &blen);
+    CHECK(gpu_len > 0, "GPU rANS encode produced bytes");
+    CHECK(cpu_len == gpu_len && memcmp(cpu_bytes, gpu_bytes, cpu_len) == 0,
+          "GPU rANS stream byte-identical to CPU (%zu vs %zu)", gpu_len, cpu_len);
+
+    /* CPU decodes GPU's stream. */
+    int32_t *d1 = malloc(per * sizeof(int32_t));
+    c2dv_test_cpu_decode_layer(gpu_bytes, gpu_len, d1, per);
+    size_t mm1 = 0; for (uint32_t i = 0; i < per; i++) if (d1[i] != coef[i]) mm1++;
+    CHECK(mm1 == 0, "CPU decodes GPU-encoded stream (%zu mismatches)", mm1);
+
+    /* GPU decodes CPU's stream. */
+    uint32_t ddesc[2] = { 0, per }, coff[1] = { 0 };
+    int32_t *d2 = malloc(per * sizeof(int32_t));
+    c2dv_metal_rans_decode(m, cpu_bytes, cpu_len, ddesc, coff, 1, d2, per);
+    size_t mm2 = 0; for (uint32_t i = 0; i < per; i++) if (d2[i] != coef[i]) mm2++;
+    CHECK(mm2 == 0, "GPU decodes CPU-encoded stream (%zu mismatches)", mm2);
+    printf("  GPU rANS bit-exact with CPU both directions (%zu bytes)\n", gpu_len);
+
+    free(coef); free(cpu_bytes); free(gpu_bytes); free(d1); free(d2);
+    c2dv_metal_free(m);
+}
+
 static void test_metal(void)
 {
     printf("test: Metal decode backend\n");
@@ -454,6 +507,7 @@ int main(void)
     test_gray();
     test_gpu();
     test_metal();
+    test_gpu_rans();
     printf("=== %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

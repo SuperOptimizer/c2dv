@@ -1,0 +1,132 @@
+#version 450
+/* GPU rANS decode — one workgroup per coefficient layer, all layers of a frame
+ * decoded in one dispatch. rANS is exact integer math, so this produces output
+ * byte-identical to the CPU decode_coef_layer.
+ *
+ * Layer wire format (matches c2dv.c encode_coef_layer):
+ *   u8 nz; nz*(u8 sym, u16 freq);        freq table (sums to 4096)
+ *   u32 rans_len; rans_len bytes;        4-way interleaved rANS payload
+ *   u32 esc_len;  esc_len  bytes;        LEB128 escape overflow stream
+ *
+ * Inputs:
+ *   layers buffer: all layer bodies concatenated
+ *   desc buffer:   per-layer { byte_offset, n_symbols } (2 u32 each)
+ *   coef_off:      per-layer output offset into the coef buffer (1 u32 each)
+ * Output:
+ *   coef buffer:   int32 coefficients, one region per layer
+ *
+ * The freq->slot table is rebuilt in threadgroup memory; the serial rANS loop
+ * runs on lane 0 (within-stream decode is serial; parallelism is across the
+ * thousands of layers in the dispatch).
+ */
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly  buffer Layers  { uint  bytes4[]; }; /* byte stream as u32 words */
+layout(std430, binding = 1) readonly  buffer Desc    { uint  desc[];   }; /* 2 u32 per layer */
+layout(std430, binding = 2) readonly  buffer CoefOff { uint  coef_off[]; };
+layout(std430, binding = 3) writeonly buffer Coef    { int   coef[];   };
+
+layout(push_constant) uniform Push { uint n_layers; } pc;
+
+const uint PROB_BITS = 12u;
+const uint M    = 4096u;
+const uint MASK = 4095u;
+const uint L    = (1u << 23);
+const uint NSTATES = 4u;
+const uint ALPHABET = 65u;
+const uint ESCAPE = 64u;
+
+shared uint  s_freq[ALPHABET];
+shared uint  s_cum[ALPHABET];
+shared uint  s_slot2sym[M];
+
+/* Byte access into the u32-packed Layers buffer. */
+uint rdbyte(uint byte_index) {
+    uint w = bytes4[byte_index >> 2];
+    return (w >> ((byte_index & 3u) * 8u)) & 0xffu;
+}
+
+int unzigzag(uint z) { return int(z >> 1) ^ -int(z & 1u); }
+
+void main() {
+    uint layer = gl_WorkGroupID.x;
+    if (layer >= pc.n_layers) return;
+    uint lid = gl_LocalInvocationID.x;
+
+    uint base = desc[layer*2u + 0u];      /* byte offset of this layer body */
+    uint n    = desc[layer*2u + 1u];      /* symbol count */
+    uint oco  = coef_off[layer];          /* output coef offset */
+
+    /* ---- read freq table (lane 0) into shared mem ---- */
+    if (lid == 0u) {
+        for (uint i = 0u; i < ALPHABET; i++) s_freq[i] = 0u;
+        uint p = base;
+        uint nz = rdbyte(p); p += 1u;
+        for (uint k = 0u; k < nz; k++) {
+            uint sym = rdbyte(p); p += 1u;
+            uint f = rdbyte(p) | (rdbyte(p+1u) << 8u); p += 2u;
+            s_freq[sym] = f;
+        }
+        uint c = 0u;
+        for (uint i = 0u; i < ALPHABET; i++) { s_cum[i] = c; c += s_freq[i]; }
+    }
+    barrier();
+
+    /* ---- build slot2sym cooperatively ---- */
+    for (uint sym = lid; sym < ALPHABET; sym += gl_WorkGroupSize.x) {
+        uint c = s_cum[sym], f = s_freq[sym];
+        for (uint j = 0u; j < f; j++) s_slot2sym[c + j] = sym;
+    }
+    barrier();
+
+    /* ---- serial rANS decode on lane 0 ---- */
+    if (lid != 0u) return;
+
+    /* locate the rANS + escape sub-streams */
+    uint p = base + 1u;
+    uint nz = rdbyte(base);
+    p = base + 1u + nz * 3u;              /* after freq table */
+    uint rans_len = rdbyte(p) | (rdbyte(p+1u)<<8u) | (rdbyte(p+2u)<<16u) | (rdbyte(p+3u)<<24u);
+    p += 4u;
+    uint rans_ptr = p;
+    uint rans_end = p + rans_len;
+    p = rans_end;
+    uint esc_len = rdbyte(p) | (rdbyte(p+1u)<<8u) | (rdbyte(p+2u)<<16u) | (rdbyte(p+3u)<<24u);
+    p += 4u;
+    uint esc_ptr = p;
+
+    /* init interleaved states: 4 lanes, 4 bytes each, MSB-first */
+    uint st[4];
+    uint rp = rans_ptr;
+    for (uint lane = 0u; lane < NSTATES; lane++) {
+        uint x = 0u;
+        x |= rdbyte(rp) << 24u; rp++;
+        x |= rdbyte(rp) << 16u; rp++;
+        x |= rdbyte(rp) << 8u;  rp++;
+        x |= rdbyte(rp);        rp++;
+        st[lane] = x;
+    }
+
+    for (uint i = 0u; i < n; i++) {
+        uint lane = i & 3u;
+        uint x = st[lane];
+        uint slot = x & MASK;
+        uint sym = s_slot2sym[slot];
+        uint f = s_freq[sym], cu = s_cum[sym];
+        x = f * (x >> PROB_BITS) + slot - cu;
+        while (x < L) { uint b = (rp < rans_end) ? rdbyte(rp) : 0u; rp++; x = (x << 8u) | b; }
+        st[lane] = x;
+
+        int v;
+        if (sym == ESCAPE) {
+            /* LEB128 from the escape stream */
+            uint ov = 0u; uint sh = 0u;
+            for (;;) { uint b = rdbyte(esc_ptr); esc_ptr++; ov |= (b & 0x7fu) << sh; if ((b & 0x80u)==0u) break; sh += 7u; }
+            v = unzigzag(ESCAPE + ov);
+        } else {
+            v = unzigzag(sym);
+        }
+        coef[oco + i] = v;
+    }
+}

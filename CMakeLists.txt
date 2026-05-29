@@ -106,6 +106,8 @@ endif()
 add_library(c2dv STATIC ${C2DV_SOURCES})
 target_include_directories(c2dv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(c2dv PUBLIC m)
+# Expose CPU coefficient-layer codec to the test for GPU<->CPU rANS parity.
+target_compile_definitions(c2dv PRIVATE C2DV_TEST_HOOKS=1)
 
 if(C2DV_GPU)
     target_compile_definitions(c2dv PRIVATE C2DV_HAVE_VULKAN=1)

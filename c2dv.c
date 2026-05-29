@@ -1291,6 +1291,26 @@ static void skip_coef_layer(c2dv_br *r)
     r->pos += esc_len;
 }
 
+#ifdef C2DV_TEST_HOOKS
+/* Test-only wrappers exposing the CPU coefficient-layer codec so the GPU rANS
+ * path can be checked for byte-level interchangeability with the CPU. */
+size_t c2dv_test_cpu_encode_layer(const int32_t *coef, uint32_t n,
+                                  uint8_t *out, size_t out_cap)
+{
+    uint8_t *scratch = c2dv_alloc(n * 8 + 4096);
+    c2dv_bw w; bw_init(&w, out, out_cap);
+    encode_coef_layer(&w, coef, n, scratch, n * 8 + 4096);
+    c2dv_free(scratch);
+    return w.overflow ? 0 : w.pos;
+}
+void c2dv_test_cpu_decode_layer(const uint8_t *in, size_t len, int32_t *coef,
+                                uint32_t n)
+{
+    c2dv_br r; br_init(&r, in, len);
+    decode_coef_layer(&r, coef, n);
+}
+#endif
+
 /* ---- INTRA tile: wavelet, quantize, layer-encode ------------------------- */
 
 /* Quantize a Mallat-packed plane into per-subband int32 coefficients, grouped
