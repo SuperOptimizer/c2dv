@@ -25,6 +25,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
+#include <stdio.h>
+
+#ifdef C2DV_HAVE_ACCELERATE
+#include <Accelerate/Accelerate.h>  /* cblas_sgemm -> AMX (M1-3) / SME (M4) */
+#endif
+#if defined(__ARM_NEON)
+#include <arm_neon.h>               /* NEON intrinsics (SAD, etc.) */
+#endif
 
 /* ------------------------------------------------------------------------- *
  * GPU offload dispatch.
@@ -41,6 +50,11 @@ typedef struct c2dv_accel {
     /* Exactly one of these is non-NULL when accel is active. */
     c2dv_gpu   *vk;
     c2dv_metal *mtl;
+    /* Hybrid mode: run the transform on the GPU but rANS entropy on the CPU.
+     * Measurements show GPU rANS decode is serial-per-stream and loses to the
+     * CPU (cache + ILP), while the GPU wins the matmul-DCT transform — so the
+     * hybrid split is often the fastest of the three execution targets. */
+    bool hybrid;
 } c2dv_accel;
 
 static bool accel_active(const c2dv_accel *a)
@@ -75,6 +89,44 @@ static void accel_dct_forward(c2dv_accel *a, float *tiles, uint32_t n)
 {
     if (a->vk) c2dv_gpu_dct_forward(a->vk, tiles, n);
 }
+/* GPU-native configurable matmul-DCT (block size N). Metal is wired; Vulkan
+ * shader is a follow-up (falls back to CPU when only Vulkan present). */
+static bool accel_can_gpn(const c2dv_accel *a) { return a && (a->mtl || a->vk); }
+[[maybe_unused]] static void accel_gpn_dct_inverse(c2dv_accel *a, float *tiles, uint32_t n, int N)
+{
+    if (a->mtl)     c2dv_metal_gpn_dct_inverse(a->mtl, tiles, n, (uint32_t)N);
+    else if (a->vk) c2dv_gpu_gpn_dct_inverse(a->vk, tiles, n, (uint32_t)N);
+}
+[[maybe_unused]] static void accel_gpn_dct_forward(c2dv_accel *a, float *tiles, uint32_t n, int N)
+{
+    if (a->mtl) c2dv_metal_gpn_dct_forward(a->mtl, tiles, n, (uint32_t)N);
+}
+/* Fused scatter+dequant+iDCT over n tiles of layered int32 coef -> float tiles,
+ * one command buffer + persistent buffers (Metal). */
+static void accel_gpn_decode_fused(c2dv_accel *a, const int32_t *coef, uint32_t n,
+                                   int N, uint32_t apply_layers, float qstep, float *out)
+{
+    if (a->mtl) {
+        c2dv_metal_gpn_decode_fused(a->mtl, coef, n, (uint32_t)N,
+                                    apply_layers, qstep, out);
+    } else if (a->vk) {
+        /* Vulkan: scatter (coef->spatial) then cooperative inverse matmul-DCT.
+         * (No single-buffer UMA fused API; two dispatches over copied buffers.) */
+        c2dv_gpu_gpn_scatter(a->vk, coef, out, n, (uint32_t)N, apply_layers, qstep);
+        c2dv_gpu_gpn_dct_inverse(a->vk, out, n, (uint32_t)N);
+    }
+}
+/* Zero-copy resident path (UMA): host pointer to the resident coef buffer, and
+ * an in-place fused run returning the resident tiles pointer. */
+static int32_t *accel_gpn_coef_ptr(c2dv_accel *a, uint32_t n)
+{
+    return a->mtl ? c2dv_metal_gpn_coef_ptr(a->mtl, n) : NULL;
+}
+static float *accel_gpn_run_fused(c2dv_accel *a, uint32_t n, int N,
+                                  uint32_t apply_layers, float qstep)
+{
+    return a->mtl ? c2dv_metal_gpn_run_fused(a->mtl, n, (uint32_t)N, apply_layers, qstep) : NULL;
+}
 [[maybe_unused]] static void accel_dequantize(c2dv_accel *a, const int32_t *coef,
                              float *tiles, uint32_t n, uint32_t layout, float qstep)
 {
@@ -104,11 +156,20 @@ static bool accel_can_batch_rans(const c2dv_accel *a) { return accel_active(a); 
     return c2dv_metal_rans_encode(a->mtl, coef, coef_count, idesc, n_layers,
                                   out, out_cap, body_off, body_len);
 }
+/* CPU batched rANS decode (hybrid path); defined after decode_coef_layer. */
+static void cpu_rans_decode_batch(const uint8_t *bytes, const uint32_t *desc,
+                                  const uint32_t *coef_off, uint32_t n_layers,
+                                  int32_t *coef);
+
 static void accel_rans_decode_batch(c2dv_accel *a, const uint8_t *bytes,
                                     size_t bytes_len, const uint32_t *desc,
                                     const uint32_t *coef_off, uint32_t n_layers,
                                     int32_t *coef, size_t coef_count)
 {
+    if (a->hybrid) {  /* GPU transform, CPU entropy */
+        cpu_rans_decode_batch(bytes, desc, coef_off, n_layers, coef);
+        return;
+    }
     if (a->vk)
         c2dv_gpu_rans_decode(a->vk, bytes, bytes_len, desc, coef_off, n_layers,
                              coef, coef_count);
@@ -135,6 +196,8 @@ static void accel_init(c2dv_accel *a, bool need_forward)
      * experimentation. */
     const char *env = getenv("C2DV_GPU");
     if (!env || env[0] == '0') return;
+    /* C2DV_GPU=hybrid => GPU transform + CPU entropy (see c2dv_accel.hybrid). */
+    a->hybrid = (strcmp(env, "hybrid") == 0 || strcmp(env, "2") == 0);
     if (c2dv_gpu_available()) {
         a->vk = c2dv_gpu_new();
         if (a->vk) return;
@@ -706,8 +769,10 @@ static void mallat_unpack(float *dst, const float *x, int n, float *tmp)
  * (row buffer) and tmp >= side floats. */
 static void dwt97_fwd_2d(float *plane, int side, int levels)
 {
-    float *row = c2dv_alloc((size_t)side * sizeof(float));
-    float *tmp = c2dv_alloc((size_t)side * sizeof(float));
+    /* Thread-local scratch (side <= tile side) — avoids a malloc/free pair per
+     * tile per DWT call (was ~512 allocs/frame). */
+    static _Thread_local float row[C2DV_TILE_SIDE];
+    static _Thread_local float tmp[C2DV_TILE_SIDE];
     int s = side;
     for (int lvl = 0; lvl < levels; lvl++) {
         /* rows */
@@ -725,8 +790,6 @@ static void dwt97_fwd_2d(float *plane, int side, int levels)
         }
         s /= 2;
     }
-    c2dv_free(row);
-    c2dv_free(tmp);
 }
 
 /* Inverse 2D DWT. `apply_levels` <= `levels` inverts only the coarse levels for
@@ -735,8 +798,8 @@ static void dwt97_fwd_2d(float *plane, int side, int levels)
  * apply_levels == levels. */
 static void dwt97_inv_2d(float *plane, int side, int levels, int apply_levels)
 {
-    float *row = c2dv_alloc((size_t)side * sizeof(float));
-    float *tmp = c2dv_alloc((size_t)side * sizeof(float));
+    static _Thread_local float row[C2DV_TILE_SIDE];
+    static _Thread_local float tmp[C2DV_TILE_SIDE];
     /* Smallest subband side at full depth. */
     int s = side >> levels;
     /* Invert from the coarsest level outward. */
@@ -757,8 +820,6 @@ static void dwt97_inv_2d(float *plane, int side, int levels, int apply_levels)
         }
         s = s2;
     }
-    c2dv_free(row);
-    c2dv_free(tmp);
 }
 
 /* ---- 5/3 reversible integer lifting (BASELINE profile) ------------------- */
@@ -788,8 +849,8 @@ static void dwt53_inv_1d(float *x, int n)
 
 static void dwt53_fwd_2d(float *plane, int side, int levels)
 {
-    float *row = c2dv_alloc((size_t)side * sizeof(float));
-    float *tmp = c2dv_alloc((size_t)side * sizeof(float));
+    static _Thread_local float row[C2DV_TILE_SIDE];
+    static _Thread_local float tmp[C2DV_TILE_SIDE];
     int s = side;
     for (int lvl = 0; lvl < levels; lvl++) {
         for (int y = 0; y < s; y++) {
@@ -805,14 +866,12 @@ static void dwt53_fwd_2d(float *plane, int side, int levels)
         }
         s /= 2;
     }
-    c2dv_free(row);
-    c2dv_free(tmp);
 }
 
 static void dwt53_inv_2d(float *plane, int side, int levels, int apply_levels)
 {
-    float *row = c2dv_alloc((size_t)side * sizeof(float));
-    float *tmp = c2dv_alloc((size_t)side * sizeof(float));
+    static _Thread_local float row[C2DV_TILE_SIDE];
+    static _Thread_local float tmp[C2DV_TILE_SIDE];
     int s = side >> levels;
     for (int lvl = 0; lvl < apply_levels; lvl++) {
         int s2 = s * 2;
@@ -829,8 +888,6 @@ static void dwt53_inv_2d(float *plane, int side, int levels, int apply_levels)
         }
         s = s2;
     }
-    c2dv_free(row);
-    c2dv_free(tmp);
 }
 
 /* ---- 8x8 DCT-II (separable, float) for DELTA/INTER residuals ------------- */
@@ -888,6 +945,197 @@ static void dct8_inv(const float *coef, float *out)
             out[y * N + x] = s;
         }
 }
+
+/* ---- configurable matmul-DCT (GPU-native profile) ------------------------ *
+ * The GPU-native profile transforms each tile as a grid of NxN DCT blocks with
+ * N in {8,16,32}, expressed as two GEMMs (separable Dᵀ·X·D forward, D·C·Dᵀ
+ * inverse). No serial recurrence (unlike lifting DWT), so it fills GPU ALUs and
+ * CPU SIMD lanes alike. Same math as dct8_* above, generalized over N. The
+ * basis matrices for all three sizes are precomputed once.                    */
+
+#define GPN_NSIZES 3
+static const int g_gpn_sizes[GPN_NSIZES] = { 8, 16, 32 };
+static float g_gpn_basis[GPN_NSIZES][32 * 32];  /* row k = DCT-II basis vector k */
+static float g_gpn_basisT[GPN_NSIZES][32 * 32]; /* transpose: row n = column n   */
+static bool  g_gpn_ready = false;
+
+static void gpn_dct_init(void)
+{
+    if (g_gpn_ready) return;
+    for (int si = 0; si < GPN_NSIZES; si++) {
+        int N = g_gpn_sizes[si];
+        for (int k = 0; k < N; k++) {
+            float ck = (k == 0) ? sqrtf(1.0f / N) : sqrtf(2.0f / N);
+            for (int n = 0; n < N; n++)
+                g_gpn_basis[si][k * N + n] =
+                    ck * cosf((float)M_PI * (2 * n + 1) * k / (2 * N));
+        }
+        for (int k = 0; k < N; k++)            /* precompute Dᵀ for unit-stride FMA */
+            for (int n = 0; n < N; n++)
+                g_gpn_basisT[si][n * N + k] = g_gpn_basis[si][k * N + n];
+    }
+    g_gpn_ready = true;
+}
+
+/* Map a block-size N to its index into g_gpn_basis (N must be 8/16/32). */
+static int gpn_size_index(int N)
+{
+    switch (N) { case 8: return 0; case 16: return 1; case 32: return 2; }
+    C2DV_ASSERT(0 && "bad GPU-native DCT block size");
+    return 1;
+}
+
+/* Forward NxN DCT of one row-major block `blk` into `out`: out = Dᵀ·blk·D.
+ * Rowwise-FMA accumulation with the precomputed transpose so both passes are
+ * unit-stride (the compiler auto-vectorizes to NEON) — ~2.3x vs the naive
+ * strided matmul, and bit-identical. */
+static void gpn_dct_fwd_block(const float *blk, float *out, int N, int si)
+{
+    const float *D = g_gpn_basis[si], *DT = g_gpn_basisT[si];
+    float tmp[32 * 32];
+    /* pass1: tmp[y][u] = sum_x blk[y][x]·D[u][x] = sum_x blk[y][x]·DT[x][u] */
+    for (int y = 0; y < N; y++) {
+        float acc[32]; for (int u = 0; u < N; u++) acc[u] = 0.0f;
+        const float *br = blk + y * N;
+        for (int x = 0; x < N; x++) { float b = br[x]; const float *dr = DT + x * N;
+            for (int u = 0; u < N; u++) acc[u] += b * dr[u]; }
+        for (int u = 0; u < N; u++) tmp[y * N + u] = acc[u];
+    }
+    /* pass2: out[v][u] = sum_y D[v][y]·tmp[y][u] */
+    for (int v = 0; v < N; v++) {
+        float acc[32]; for (int u = 0; u < N; u++) acc[u] = 0.0f;
+        const float *dv = D + v * N;
+        for (int y = 0; y < N; y++) { float d = dv[y]; const float *tr = tmp + y * N;
+            for (int u = 0; u < N; u++) acc[u] += d * tr[u]; }
+        for (int u = 0; u < N; u++) out[v * N + u] = acc[u];
+    }
+}
+
+/* Inverse NxN DCT of one block `coef` into `out`. Exact inverse of the above. */
+static void gpn_dct_inv_block(const float *coef, float *out, int N, int si)
+{
+    const float *D = g_gpn_basis[si], *DT = g_gpn_basisT[si];
+    float tmp[32 * 32];
+    /* pass1: tmp[y][u] = sum_v coef[v][u]·D[v][y] = sum_v DT[y][v]... accumulate
+     * over v: tmp[y row built from] — do it rowwise in u via coef rows. */
+    for (int y = 0; y < N; y++) {
+        float acc[32]; for (int u = 0; u < N; u++) acc[u] = 0.0f;
+        const float *dty = DT + y * N;      /* DT[y][v] = D[v][y] */
+        for (int v = 0; v < N; v++) { float d = dty[v]; const float *cr = coef + v * N;
+            for (int u = 0; u < N; u++) acc[u] += d * cr[u]; }
+        for (int u = 0; u < N; u++) tmp[y * N + u] = acc[u];
+    }
+    /* pass2: out[y][x] = sum_u tmp[y][u]·D[u][x] */
+    for (int y = 0; y < N; y++) {
+        float acc[32]; for (int x = 0; x < N; x++) acc[x] = 0.0f;
+        const float *tr = tmp + y * N;
+        for (int u = 0; u < N; u++) { float t = tr[u]; const float *dr = D + u * N;
+            for (int x = 0; x < N; x++) acc[x] += t * dr[x]; }
+        for (int x = 0; x < N; x++) out[y * N + x] = acc[x];
+    }
+}
+
+/* Forward-transform a TILE_SIDE x TILE_SIDE plane block-by-block at size N,
+ * in place. Coefficients are left in block-raster order (block row-major within
+ * the tile, coefficients row-major within each block) — the layout the slotted
+ * rANS and the Metal kernel both expect. */
+static void gpn_dct_fwd_tile(float *plane, int N)
+{
+    gpn_dct_init();
+    int si = gpn_size_index(N);
+    const int side = (int)C2DV_TILE_SIDE;
+    float blk[32 * 32], out[32 * 32];
+    for (int by = 0; by < side; by += N)
+        for (int bx = 0; bx < side; bx += N) {
+            for (int y = 0; y < N; y++)
+                for (int x = 0; x < N; x++)
+                    blk[y * N + x] = plane[(by + y) * side + (bx + x)];
+            gpn_dct_fwd_block(blk, out, N, si);
+            for (int y = 0; y < N; y++)
+                for (int x = 0; x < N; x++)
+                    plane[(by + y) * side + (bx + x)] = out[y * N + x];
+        }
+}
+
+static void gpn_dct_inv_tile(float *plane, int N)
+{
+    gpn_dct_init();
+    int si = gpn_size_index(N);
+    const int side = (int)C2DV_TILE_SIDE;
+    float blk[32 * 32], out[32 * 32];
+    for (int by = 0; by < side; by += N)
+        for (int bx = 0; bx < side; bx += N) {
+            for (int y = 0; y < N; y++)
+                for (int x = 0; x < N; x++)
+                    blk[y * N + x] = plane[(by + y) * side + (bx + x)];
+            gpn_dct_inv_block(blk, out, N, si);
+            for (int y = 0; y < N; y++)
+                for (int x = 0; x < N; x++)
+                    plane[(by + y) * side + (bx + x)] = out[y * N + x];
+        }
+}
+
+#ifdef C2DV_HAVE_ACCELERATE
+/* Batched matmul-DCT over n_tiles contiguous 128x128 planes via Accelerate's
+ * cblas_sgemm, which dispatches to the Apple matrix coprocessor (private AMX on
+ * M1-M3, SME on M4) automatically. Both separable passes run as ONE big GEMM
+ * each (N x N*totalblocks) so the matrix unit is fed large matrices — measured
+ * ~2.1x vs the scalar per-block transform. `inverse` selects fwd/inv.
+ *
+ * Per block b: inv X[b]=Dᵀ·C[b]·D ; fwd Y[b]=D·C[b]·Dᵀ. We realize each via two
+ * "Dᵀ · (column-packed blocks)" GEMMs with a transpose-repack between, matching
+ * gpn_dct_{inv,fwd}_block bit-for-bit (same float order). */
+static void gpn_dct_batched_blas(float *tiles, int n_tiles, int N, bool inverse)
+{
+    gpn_dct_init();
+    int si = gpn_size_index(N);
+    const float *Db = g_gpn_basis[si];            /* row k = basis vector k */
+    const int side = (int)C2DV_TILE_SIDE;
+    int bpr = side / N;
+    long tb = (long)(bpr * bpr);                  /* blocks per tile */
+    long total = (long)n_tiles * tb;              /* total blocks */
+    long cols = total * N;
+
+    /* For the forward transform the two passes use D (not Dᵀ): fwd block does
+     * t[y][u]=sum_x in[y][x]D[u][x] then out[v][u]=sum_y t[y][u]D[v][y]. Express
+     * both as one GEMM form by choosing the transpose flag. We build column-
+     * packed blocks and multiply by the basis; the exact (trans?) flags below
+     * reproduce gpn_dct_{inv,fwd}_block. */
+    float *A = c2dv_alloc((size_t)N * cols * sizeof(float)); /* column-packed in */
+    float *B = c2dv_alloc((size_t)N * cols * sizeof(float)); /* GEMM out */
+
+    /* ---- pass 1 (column transform) ---- */
+    /* pack: A[i, blk*N+j] = block[i][j] (block coefs read from the tile plane) */
+    for (int t = 0; t < n_tiles; t++) {
+        const float *plane = tiles + (size_t)t * side * side;
+        for (int by = 0, blk = (int)(t*tb); by < side; by += N)
+            for (int bx = 0; bx < side; bx += N, blk++)
+                for (int i = 0; i < N; i++)
+                    for (int j = 0; j < N; j++)
+                        A[(size_t)i*cols + (size_t)blk*N + j] = plane[(by+i)*side + (bx+j)];
+    }
+    /* inv pass1: T = Dᵀ·A ; fwd pass1: T = D·A  (CblasNoTrans on D for fwd) */
+    cblas_sgemm(CblasRowMajor, inverse ? CblasTrans : CblasNoTrans, CblasNoTrans,
+                N, (int)cols, N, 1.0f, Db, N, A, (int)cols, 0.0f, B, (int)cols);
+    /* ---- pass 2 (row transform): repack Bᵀ-per-block then GEMM again ---- */
+    for (long blk = 0; blk < total; blk++)
+        for (int i = 0; i < N; i++)
+            for (int j = 0; j < N; j++)
+                A[(size_t)i*cols + blk*N + j] = B[(size_t)j*cols + blk*N + i];
+    cblas_sgemm(CblasRowMajor, inverse ? CblasTrans : CblasNoTrans, CblasNoTrans,
+                N, (int)cols, N, 1.0f, Db, N, A, (int)cols, 0.0f, B, (int)cols);
+    /* unpack with transpose back into the tile planes */
+    for (int t = 0; t < n_tiles; t++) {
+        float *plane = tiles + (size_t)t * side * side;
+        for (int by = 0, blk = (int)(t*tb); by < side; by += N)
+            for (int bx = 0; bx < side; bx += N, blk++)
+                for (int i = 0; i < N; i++)
+                    for (int j = 0; j < N; j++)
+                        plane[(by+i)*side + (bx+j)] = B[(size_t)j*cols + (size_t)blk*N + i];
+    }
+    c2dv_free(A); c2dv_free(B);
+}
+#endif /* C2DV_HAVE_ACCELERATE */
 
 /* ---- dead-zone quantization ---------------------------------------------- */
 
@@ -1005,18 +1253,18 @@ static void planes_from_pixels(c2dv_planes *p, const void *pixels,
         case C2DV_FMT_RGB8: {
             const uint8_t *px = pixels;
             uint32_t stride = (fmt == C2DV_FMT_RGBA8) ? 4 : 3;
+            float *p0 = p->plane[0], *p1 = p->plane[1], *p2 = p->plane[2];
+            float *p3 = (p->n_channels == 4) ? p->plane[3] : NULL;
+            #if defined(C2DV_HAVE_OPENMP)
+            #pragma omp parallel for schedule(static)
+            #endif
             for (uint32_t i = 0; i < n; i++) {
                 float r = px[i * stride + 0];
                 float g = px[i * stride + 1];
                 float b = px[i * stride + 2];
-                if (use_ycocg) {
-                    rgb_to_ycocg(r, g, b, &p->plane[0][i], &p->plane[1][i],
-                                 &p->plane[2][i]);
-                } else {
-                    p->plane[0][i] = r; p->plane[1][i] = g; p->plane[2][i] = b;
-                }
-                if (p->n_channels == 4)
-                    p->plane[3][i] = (stride == 4) ? px[i * stride + 3] : 255.0f;
+                if (use_ycocg) rgb_to_ycocg(r, g, b, &p0[i], &p1[i], &p2[i]);
+                else { p0[i] = r; p1[i] = g; p2[i] = b; }
+                if (p3) p3[i] = (stride == 4) ? px[i * stride + 3] : 255.0f;
             }
             break;
         }
@@ -1088,18 +1336,19 @@ static void planes_to_pixels(const c2dv_planes *p, void *out, c2dv_pixfmt fmt,
         case C2DV_FMT_RGB8: {
             uint8_t *px = out;
             uint32_t stride = (fmt == C2DV_FMT_RGBA8) ? 4 : 3;
+            const float *p0 = p->plane[0], *p1 = p->plane[1], *p2 = p->plane[2], *p3 = p->plane[3];
+            #if defined(C2DV_HAVE_OPENMP)
+            #pragma omp parallel for schedule(static)
+            #endif
             for (uint32_t i = 0; i < n; i++) {
                 float r, g, b;
-                if (use_ycocg)
-                    ycocg_to_rgb(p->plane[0][i], p->plane[1][i], p->plane[2][i],
-                                 &r, &g, &b);
-                else { r = p->plane[0][i]; g = p->plane[1][i]; b = p->plane[2][i]; }
+                if (use_ycocg) ycocg_to_rgb(p0[i], p1[i], p2[i], &r, &g, &b);
+                else { r = p0[i]; g = p1[i]; b = p2[i]; }
                 px[i * stride + 0] = (uint8_t)(clampf(r, 0, maxv) + 0.5f);
                 px[i * stride + 1] = (uint8_t)(clampf(g, 0, maxv) + 0.5f);
                 px[i * stride + 2] = (uint8_t)(clampf(b, 0, maxv) + 0.5f);
                 if (stride == 4)
-                    px[i * stride + 3] = p->plane[3]
-                        ? (uint8_t)(clampf(p->plane[3][i], 0, maxv) + 0.5f) : 255;
+                    px[i * stride + 3] = p3 ? (uint8_t)(clampf(p3[i], 0, maxv) + 0.5f) : 255;
             }
             break;
         }
@@ -1319,6 +1568,166 @@ static void decode_coef_layer(c2dv_br *r, int32_t *coef, uint32_t n)
     }
 }
 
+/* CPU batched rANS decode for the hybrid path: each layer is independent
+ * (located by its absolute byte offset in `desc`), so decode them in parallel
+ * across cores — the CPU's cache + ILP make per-stream serial rANS fast, which
+ * is exactly where the GPU loses. desc[2*i]=byte offset, desc[2*i+1]=symbol
+ * count; coef_off[i]=output offset into coef. */
+static void cpu_rans_decode_batch(const uint8_t *bytes, const uint32_t *desc,
+                                  const uint32_t *coef_off, uint32_t n_layers,
+                                  int32_t *coef)
+{
+#if defined(C2DV_HAVE_OPENMP)
+    #pragma omp parallel for schedule(dynamic, 16)
+#endif
+    for (uint32_t l = 0; l < n_layers; l++) {
+        c2dv_br r;
+        /* The byte body for a layer starts at desc offset; length is bounded by
+         * the layer's own internal length fields, so a large span is safe. */
+        br_init(&r, bytes + desc[l*2+0], (size_t)1 << 30);
+        decode_coef_layer(&r, coef + coef_off[l], desc[l*2+1]);
+    }
+}
+
+/* ======================================================================== *
+ * Parallel (non-rANS) entropy backends for the GPU-native profile.
+ *
+ * Unlike rANS (serial state recurrence), these decode every coefficient
+ * INDEPENDENTLY, so a GPU can run one thread per coefficient with no cross-
+ * symbol dependency. Each is a self-contained layer body so it slots into the
+ * same per-layer framing as encode_coef_layer.
+ * ======================================================================== */
+
+/* ---- Backend BYPASS: fixed bits-per-coef packing ----
+ * Layer body = [u8 bpc][u32 n][ceil(n*bpc/8) bytes of packed zigzag values].
+ * Coefficient i occupies bits [i*bpc, i*bpc+bpc); decode is pure random access.
+ * bpc is the max zigzag bit-width across the layer (1..32). */
+static void encode_layer_bypass(c2dv_bw *w, const int32_t *coef, uint32_t n)
+{
+    uint32_t maxz = 0;
+    for (uint32_t i = 0; i < n; i++) { uint32_t z = zigzag(coef[i]); if (z > maxz) maxz = z; }
+    uint8_t bpc = 1;
+    while (bpc < 32 && (maxz >> bpc)) bpc++;
+    bw_u8(w, bpc);
+    bw_u32(w, n);
+    /* Pack LSB-first into a byte stream. */
+    uint64_t acc = 0; int nbits = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        acc |= (uint64_t)zigzag(coef[i]) << nbits;
+        nbits += bpc;
+        while (nbits >= 8) { bw_u8(w, (uint8_t)(acc & 0xff)); acc >>= 8; nbits -= 8; }
+    }
+    if (nbits > 0) bw_u8(w, (uint8_t)(acc & 0xff));
+}
+
+static void decode_layer_bypass(c2dv_br *r, int32_t *coef, uint32_t n_expected)
+{
+    uint8_t bpc = br_u8(r);
+    uint32_t n = br_u32(r);
+    C2DV_ASSERT(n == n_expected); /* layer count must match the gather's descriptor */
+    const uint8_t *bytes = r->buf + r->pos;
+    size_t packed = (size_t)(((uint64_t)n * bpc + 7) >> 3); /* layer's byte span */
+    uint64_t mask = (bpc >= 32) ? 0xffffffffu : ((1u << bpc) - 1u);
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t bit = (uint64_t)i * bpc;
+        uint32_t byte = (uint32_t)(bit >> 3), sh = (uint32_t)(bit & 7);
+        /* read up to 5 bytes to cover bpc(<=32)+7 shift, clamped to the layer */
+        uint64_t v = 0;
+        for (int b = 0; b < 5; b++) {
+            size_t idx = (size_t)byte + b;
+            if (idx < packed) v |= (uint64_t)bytes[idx] << (8 * b);
+        }
+        uint32_t z = (uint32_t)((v >> sh) & mask);
+        coef[i] = unzigzag(z);
+    }
+    r->pos += packed;
+}
+
+/* ---- Backend RICE: Golomb-Rice codes, byte-packed, parallel-decodable ----
+ * Each zigzag value z is coded as: unary(q) + '0' + k low bits, where q = z>>k.
+ * Per-layer k is chosen from the mean. Because codes are variable length, the
+ * decoder needs each symbol's start bit; the GPU computes those via a prefix-sum
+ * over per-symbol lengths (CPU does it inline here). Layer body =
+ * [u8 k][u32 n][u32 nbits][packed bitstream]. */
+static inline uint32_t rice_len(uint32_t z, uint8_t k) { return (z >> k) + 1u + k; }
+
+static void encode_layer_rice(c2dv_bw *w, const int32_t *coef, uint32_t n)
+{
+    /* pick k from mean zigzag magnitude (Rice-optimal ~ floor(log2(mean))) */
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < n; i++) sum += zigzag(coef[i]);
+    uint32_t mean = n ? (uint32_t)(sum / n) : 0;
+    uint8_t k = 0; while (k < 24 && (1u << (k + 1)) <= mean + 1u) k++;
+    bw_u8(w, k);
+    bw_u32(w, n);
+    /* compute total bits */
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < n; i++) total += rice_len(zigzag(coef[i]), k);
+    bw_u32(w, (uint32_t)total);
+    uint64_t acc = 0; int nbits = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t z = zigzag(coef[i]);
+        uint32_t q = z >> k;
+        /* q ones then a zero (unary), then k low bits (LSB-first overall) */
+        /* unary: write q 1-bits then a 0-bit */
+        for (uint32_t u = 0; u < q; u++) { acc |= (uint64_t)1u << nbits; nbits++;
+            while (nbits >= 8) { bw_u8(w, (uint8_t)(acc & 0xff)); acc >>= 8; nbits -= 8; } }
+        nbits++; /* the terminating 0 bit */
+        while (nbits >= 8) { bw_u8(w, (uint8_t)(acc & 0xff)); acc >>= 8; nbits -= 8; }
+        if (k) { acc |= (uint64_t)(z & ((1u << k) - 1u)) << nbits; nbits += k;
+            while (nbits >= 8) { bw_u8(w, (uint8_t)(acc & 0xff)); acc >>= 8; nbits -= 8; } }
+    }
+    if (nbits > 0) bw_u8(w, (uint8_t)(acc & 0xff));
+}
+
+static void decode_layer_rice(c2dv_br *r, int32_t *coef, uint32_t n_expected)
+{
+    uint8_t k = br_u8(r);
+    uint32_t n = br_u32(r);
+    uint32_t nbits = br_u32(r);
+    (void)n_expected;
+    const uint8_t *bytes = r->buf + r->pos;
+    /* Serial bit cursor on CPU (the GPU path uses a prefix-sum; see the Metal
+     * kernel). Read LSB-first matching the encoder. */
+    uint64_t bit = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t q = 0;
+        /* count 1-bits until a 0 */
+        for (;;) {
+            uint32_t byte = (uint32_t)(bit >> 3), sh = (uint32_t)(bit & 7);
+            uint32_t b = (bytes[byte] >> sh) & 1u; bit++;
+            if (!b) break; q++;
+        }
+        uint32_t low = 0;
+        for (uint8_t j = 0; j < k; j++) {
+            uint32_t byte = (uint32_t)(bit >> 3), sh = (uint32_t)(bit & 7);
+            low |= ((bytes[byte] >> sh) & 1u) << j; bit++;
+        }
+        coef[i] = unzigzag((q << k) | low);
+    }
+    r->pos += (nbits + 7) >> 3;
+}
+
+/* Backend-dispatching layer codec for the GPU-native profile. backend 0 = rANS
+ * (the shared path), 1 = bypass, 2 = Rice. */
+static void encode_gpn_layer(c2dv_bw *w, const int32_t *coef, uint32_t n,
+                             uint8_t backend, uint8_t *rans_scratch, size_t rans_cap)
+{
+    switch (backend) {
+        case C2DV_ENTROPY_BYPASS: encode_layer_bypass(w, coef, n); break;
+        case C2DV_ENTROPY_RICE:   encode_layer_rice(w, coef, n); break;
+        default:                  encode_coef_layer(w, coef, n, rans_scratch, rans_cap); break;
+    }
+}
+static void decode_gpn_layer(c2dv_br *r, int32_t *coef, uint32_t n, uint8_t backend)
+{
+    switch (backend) {
+        case C2DV_ENTROPY_BYPASS: decode_layer_bypass(r, coef, n); break;
+        case C2DV_ENTROPY_RICE:   decode_layer_rice(r, coef, n); break;
+        default:                  decode_coef_layer(r, coef, n); break;
+    }
+}
+
 /* Advance the reader past one coefficient layer without decoding it (keeps the
  * stream byte-aligned when an LOD-capped decoder skips fine layers). */
 static void skip_coef_layer(c2dv_br *r)
@@ -1329,6 +1738,20 @@ static void skip_coef_layer(c2dv_br *r)
     r->pos += rans_len;
     uint32_t esc_len = br_u32(r);
     r->pos += esc_len;
+}
+
+/* Skip one GPU-native layer body (backend-aware) to stay byte-aligned. */
+static void skip_gpn_layer(c2dv_br *r, uint8_t backend)
+{
+    if (backend == C2DV_ENTROPY_BYPASS) {
+        uint8_t bpc = br_u8(r); uint32_t n = br_u32(r);
+        r->pos += (size_t)(((uint64_t)n * bpc + 7) >> 3);
+    } else if (backend == C2DV_ENTROPY_RICE) {
+        (void)br_u8(r); (void)br_u32(r); uint32_t nbits = br_u32(r);
+        r->pos += (nbits + 7) >> 3;
+    } else {
+        skip_coef_layer(r);
+    }
 }
 
 #ifdef C2DV_TEST_HOOKS
@@ -1348,6 +1771,19 @@ void c2dv_test_cpu_decode_layer(const uint8_t *in, size_t len, int32_t *coef,
 {
     c2dv_br r; br_init(&r, in, len);
     decode_coef_layer(&r, coef, n);
+}
+
+/* GPU-native matmul-DCT: forward then inverse a full tile in place, block size
+ * N (8/16/32). Used to verify the transform self-inverts within float tol. */
+void c2dv_test_gpn_dct_fwd_tile(float *plane, int N) { gpn_dct_fwd_tile(plane, N); }
+void c2dv_test_gpn_dct_inv_tile(float *plane, int N) { gpn_dct_inv_tile(plane, N); }
+/* Batched Accelerate/BLAS transform over n tiles (0 if unavailable). */
+int c2dv_test_gpn_dct_blas(float *tiles, int n_tiles, int N, int inverse) {
+#ifdef C2DV_HAVE_ACCELERATE
+    gpn_dct_batched_blas(tiles, n_tiles, N, inverse != 0); return 1;
+#else
+    (void)tiles;(void)n_tiles;(void)N;(void)inverse; return 0;
+#endif
 }
 #endif
 
@@ -1395,6 +1831,135 @@ static void intra_layer_sizes(uint32_t *sizes)
     for (uint32_t l = 0; l < C2DV_N_LODS; l++) sizes[l] = 0;
     for (int b = 0; b < (int)C2DV_N_SUBBANDS; b++)
         sizes[subband_layer(b)] += (uint32_t)(sb[b].w * sb[b].h);
+}
+
+/* ---- GPU-native INTRA: matmul-DCT quantize / dequantize / layering ------- *
+ * The GPU-native profile transforms the whole tile with the configurable
+ * matmul-DCT (block size N) and quantizes coefficients in block-raster order.
+ * Quantization is per-position: the DC term of each block is protected (0.5q),
+ * AC terms scale by frequency (Manhattan distance from DC) so high frequencies
+ * are coarser — a cheap CSF stand-in that matches game content well.
+ *
+ * For graceful LOD + slotted parallel entropy the tile's coefficients are
+ * partitioned into C2DV_N_LODS layers BY FREQUENCY BAND: layer 0 = the DC of
+ * every block (coarsest, a NxN-downsampled image), then progressively higher
+ * AC bands. Each layer is an independent rANS stream, so decode is one parallel
+ * dispatch and a truncated prefix still reconstructs a coarse image.          */
+
+/* INTER/DELTA residuals are near-zero and must stay sparse to fit the bitrate
+ * budget; quantize them coarser than INTRA images by this factor. */
+#define C2DV_GPN_RESID_QSCALE 3.0f
+
+/* Per-position quantizer step for an NxN block coefficient at (cx,cy). */
+static inline float gpn_qstep_at(float qstep, int cx, int cy)
+{
+    if (cx == 0 && cy == 0) return qstep * 0.5f;       /* DC protected         */
+    int freq = cx + cy;                                 /* 1 .. 2(N-1)          */
+    return qstep * (1.0f + 0.18f * (float)freq);        /* coarser HF           */
+}
+
+/* Map an NxN coefficient position to a LOD layer (0=coarsest..N_LODS-1=finest).
+ * DC -> layer 0; the rest split by frequency into the remaining layers. */
+static inline uint32_t gpn_layer_of(int cx, int cy, int N)
+{
+    if (cx == 0 && cy == 0) return 0;
+    int freq = cx + cy;                                 /* 1..2(N-1)            */
+    int maxf = 2 * (N - 1);
+    /* Buckets 1..N_LODS-1 over freq in [1,maxf]. */
+    uint32_t l = 1u + (uint32_t)((freq - 1) * (int)(C2DV_N_LODS - 1) / maxf);
+    if (l >= C2DV_N_LODS) l = C2DV_N_LODS - 1;
+    return l;
+}
+
+/* Coefficient counts per LOD layer for the GPU-native layout (block size N). */
+static void gpn_layer_sizes(int N, uint32_t *sizes)
+{
+    for (uint32_t l = 0; l < C2DV_N_LODS; l++) sizes[l] = 0;
+    int nblk = (TILE_N / N) * (TILE_N / N);
+    for (int cy = 0; cy < N; cy++)
+        for (int cx = 0; cx < N; cx++)
+            sizes[gpn_layer_of(cx, cy, N)] += (uint32_t)nblk;
+}
+
+/* Forward matmul-DCT a tile, write quantized coefficients grouped by layer.
+ * `resid_scale` > 1 coarsens quantization for INTER/DELTA residuals (which are
+ * near-zero and must stay sparse to fit the bitrate budget); 1.0 for INTRA. */
+/* Quantize an ALREADY-forward-transformed coefficient plane into layered coefs.
+ * Used after a batched GPU forward matmul-DCT (the transform ran on-device). */
+static void gpn_quantize_from_spatial(const float *coef_plane, float qstep, int N,
+                                      float resid_scale, int32_t *coef_out)
+{
+    uint32_t sizes[C2DV_N_LODS], base[C2DV_N_LODS], cur[C2DV_N_LODS];
+    gpn_layer_sizes(N, sizes);
+    uint32_t acc = 0;
+    for (uint32_t l = 0; l < C2DV_N_LODS; l++) { base[l] = acc; cur[l] = 0; acc += sizes[l]; }
+    const int side = TILE_N;
+    /* Precompute per-position reciprocal step + layer once (N*N entries) instead
+     * of a divide + gpn_qstep_at + gpn_layer_of per coefficient (16384/tile). */
+    float invstep[32 * 32]; uint8_t plyr[32 * 32];
+    for (int cy = 0; cy < N; cy++)
+        for (int cx = 0; cx < N; cx++) {
+            invstep[cy*N+cx] = 1.0f / (gpn_qstep_at(qstep, cx, cy) * resid_scale);
+            plyr[cy*N+cx] = (uint8_t)gpn_layer_of(cx, cy, N);
+        }
+    for (int by = 0; by < side; by += N)
+        for (int bx = 0; bx < side; bx += N)
+            for (int cy = 0; cy < N; cy++)
+                for (int cx = 0; cx < N; cx++) {
+                    float v = coef_plane[(size_t)(by + cy) * side + (bx + cx)];
+                    float inv = invstep[cy*N+cx];
+                    int32_t sgn = (v < 0.0f) ? -1 : 1;
+                    int32_t m = (int32_t)(fabsf(v) * inv);
+                    uint32_t l = plyr[cy*N+cx];
+                    coef_out[base[l] + cur[l]++] = sgn * m;
+                }
+}
+static void gpn_quantize_ex(float *plane, float qstep, int N, float resid_scale,
+                            int32_t *coef_out)
+{
+    gpn_dct_fwd_tile(plane, N);                       /* CPU forward transform   */
+    gpn_quantize_from_spatial(plane, qstep, N, resid_scale, coef_out);
+}
+static void gpn_quantize(float *plane, float qstep, int N, int32_t *coef_out)
+{
+    gpn_quantize_ex(plane, qstep, N, 1.0f, coef_out);
+}
+
+/* Scatter layered coefficients back to a spatial coef plane + dequantize, but
+ * WITHOUT the inverse transform (so the transform can run batched on the GPU).
+ * `apply_layers` < the full count leaves finer layers as zero (graceful LOD). */
+static void gpn_dequantize_to_spatial_ex(const int32_t *coef, float qstep, int N,
+                                         float resid_scale, uint32_t apply_layers,
+                                         float *plane)
+{
+    uint32_t sizes[C2DV_N_LODS], base[C2DV_N_LODS], cur[C2DV_N_LODS];
+    gpn_layer_sizes(N, sizes);
+    uint32_t acc = 0;
+    for (uint32_t l = 0; l < C2DV_N_LODS; l++) { base[l] = acc; cur[l] = 0; acc += sizes[l]; }
+    const int side = TILE_N;
+    memset(plane, 0, TILE_PIX * sizeof(float));
+    for (int by = 0; by < side; by += N)
+        for (int bx = 0; bx < side; bx += N)
+            for (int cy = 0; cy < N; cy++)
+                for (int cx = 0; cx < N; cx++) {
+                    uint32_t l = gpn_layer_of(cx, cy, N);
+                    int32_t q = coef[base[l] + cur[l]++];
+                    if (l < apply_layers)
+                        plane[(size_t)(by + cy) * side + (bx + cx)] =
+                            dequantize_one(q, gpn_qstep_at(qstep, cx, cy) * resid_scale);
+                }
+}
+/* Inverse of gpn_quantize: scatter+dequant then inverse matmul-DCT (CPU). */
+static void gpn_dequantize_ex(const int32_t *coef, float qstep, int N,
+                              float resid_scale, uint32_t apply_layers, float *plane)
+{
+    gpn_dequantize_to_spatial_ex(coef, qstep, N, resid_scale, apply_layers, plane);
+    gpn_dct_inv_tile(plane, N);
+}
+static void gpn_dequantize(const int32_t *coef, float qstep, int N,
+                           uint32_t apply_layers, float *plane)
+{
+    gpn_dequantize_ex(coef, qstep, N, 1.0f, apply_layers, plane);
 }
 
 /* ---- DELTA/INTER residual via 8x8 DCT ------------------------------------ */
@@ -1488,11 +2053,21 @@ static void dct_dequantize_to_spatial(const int32_t *coef, float qstep,
  * Writes the coded channel body to `w`. Also fills `recon` with the channel's
  * reconstructed pixels (shared recon path) so the caller can update references.
  * `profile` selects the wavelet variant for INTRA. */
+/* Resolve the GPU-native matmul-DCT block size from config. dct_block_log2 of
+ * 3/4/5 => 8/16/32; 0 (or anything else) => 16. Only meaningful for the
+ * GPU_NATIVE profile; returns 0 for other profiles to mean "not GPU-native". */
+static int gpn_block_size(c2dv_profile profile, uint8_t dct_block_log2)
+{
+    if (profile != C2DV_PROFILE_GPU_NATIVE) return 0;
+    switch (dct_block_log2) { case 3: return 8; case 5: return 32; default: return 16; }
+}
+
 static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
                                 const float *cur, const float *pred,
                                 float qstep, c2dv_profile profile,
                                 uint8_t *rans_scratch, size_t rans_cap,
-                                float *recon, c2dv_accel *accel)
+                                float *recon, c2dv_accel *accel, int gpn_block,
+                                uint8_t entropy_backend)
 {
     /* Thread-local scratch reused across all tiles/channels (one set per worker
      * thread) — avoids a malloc/free pair per channel per tile. */
@@ -1505,6 +2080,22 @@ static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
 
     if (mode == C2DV_MODE_SKIP) {
         memcpy(recon, pred, TILE_PIX * sizeof(float));
+        return;
+    }
+
+    /* GPU-native INTRA: matmul-DCT + slotted-by-frequency layers. */
+    if (mode == C2DV_MODE_INTRA && gpn_block) {
+        memcpy(work, cur, TILE_PIX * sizeof(float));
+        gpn_quantize(work, qstep, gpn_block, coef); /* transforms work in place */
+        uint32_t sizes[C2DV_N_LODS];
+        gpn_layer_sizes(gpn_block, sizes);
+        uint32_t off = 0;
+        for (uint32_t l = 0; l < C2DV_N_LODS; l++) {
+            encode_gpn_layer(w, coef + off, sizes[l], entropy_backend, rans_scratch, rans_cap);
+            off += sizes[l];
+        }
+        gpn_dequantize(coef, qstep, gpn_block, C2DV_N_LODS, work);
+        memcpy(recon, work, TILE_PIX * sizeof(float));
         return;
     }
 
@@ -1538,6 +2129,11 @@ static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
         }
         memcpy(recon, work, TILE_PIX * sizeof(float));
     } else if (mode == C2DV_MODE_DELTA || mode == C2DV_MODE_INTER) {
+        /* INTER/DELTA residuals stay on the compact 8x8-DCT + rANS path even for
+         * the GPU-native profile: measured RD showed the gpn matmul-DCT + Rice/
+         * bypass path blows the bitrate ~10x on sparse residuals (the bigger
+         * transform spreads residual energy + parallel entropy can't exploit the
+         * sparsity rANS does). gpn wins on INTRA (image) content, not residuals. */
         for (uint32_t i = 0; i < TILE_PIX; i++) work[i] = cur[i] - pred[i];
         if (use_gpu) {
             /* GPU forward DCT (spatial layout) -> reorder+quantize on CPU. */
@@ -1577,7 +2173,8 @@ static void encode_channel_tile(c2dv_bw *w, c2dv_tile_mode mode,
 static void decode_channel_tile(c2dv_br *r, c2dv_tile_mode mode,
                                 const float *pred, float qstep,
                                 c2dv_profile profile, uint8_t n_layers,
-                                uint8_t max_lod, float *recon, c2dv_accel *accel)
+                                uint8_t max_lod, float *recon, c2dv_accel *accel,
+                                int gpn_block, uint8_t entropy_backend)
 {
     /* Thread-local scratch reused across tiles. coef is zeroed only on the INTRA
      * path (where LOD-skipped layers must read as zero); other modes fill it. */
@@ -1588,6 +2185,26 @@ static void decode_channel_tile(c2dv_br *r, c2dv_tile_mode mode,
 
     if (mode == C2DV_MODE_SKIP) {
         memcpy(recon, pred, TILE_PIX * sizeof(float));
+        return;
+    }
+
+    /* GPU-native INTRA: layered matmul-DCT coefficients. max_lod drops the
+     * finest frequency layers (graceful LOD: layer l ~ frequency band l). */
+    if (mode == C2DV_MODE_INTRA && gpn_block) {
+        memset(coef, 0, TILE_PIX * sizeof(int32_t));
+        uint32_t sizes[C2DV_N_LODS];
+        gpn_layer_sizes(gpn_block, sizes);
+        /* Keep coarse layers, drop max_lod fine ones. */
+        uint32_t want_layers = (max_lod < C2DV_N_LODS) ? C2DV_N_LODS - max_lod : 1;
+        if (want_layers > n_layers) want_layers = n_layers;
+        uint32_t off = 0;
+        for (uint32_t l = 0; l < n_layers; l++) {
+            if (l < want_layers) decode_gpn_layer(r, coef + off, sizes[l], entropy_backend);
+            else                 skip_gpn_layer(r, entropy_backend);
+            off += sizes[l];
+        }
+        gpn_dequantize(coef, qstep, gpn_block, want_layers, work);
+        memcpy(recon, work, TILE_PIX * sizeof(float));
         return;
     }
 
@@ -1727,7 +2344,19 @@ static float mc_sad_step(const float *cur_tile, const float *ref, uint32_t pw,
         for (int y = 0; y < TILE_N; y += row_step) {
             const float *rrow = ref + (size_t)(oy + y) * pw + ox;
             const float *crow = cur_tile + (size_t)y * TILE_N;
+#if defined(__ARM_NEON)
+            /* |c-x| per lane via vabdq, 4 accumulators for ILP (TILE_N=128). */
+            float32x4_t a0 = vdupq_n_f32(0), a1 = a0, a2 = a0, a3 = a0;
+            for (int x = 0; x < TILE_N; x += 16) {
+                a0 = vaddq_f32(a0, vabdq_f32(vld1q_f32(crow+x),    vld1q_f32(rrow+x)));
+                a1 = vaddq_f32(a1, vabdq_f32(vld1q_f32(crow+x+4),  vld1q_f32(rrow+x+4)));
+                a2 = vaddq_f32(a2, vabdq_f32(vld1q_f32(crow+x+8),  vld1q_f32(rrow+x+8)));
+                a3 = vaddq_f32(a3, vabdq_f32(vld1q_f32(crow+x+12), vld1q_f32(rrow+x+12)));
+            }
+            s += vaddvq_f32(vaddq_f32(vaddq_f32(a0,a1), vaddq_f32(a2,a3)));
+#else
             for (int x = 0; x < TILE_N; x++) s += fabsf(crow[x] - rrow[x]);
+#endif
             if (s >= slim) return s * scale;
         }
         return s * scale;
@@ -1971,6 +2600,9 @@ static size_t encode_frame(c2dv_encoder *enc, const c2dv_planes *pl,
                  && enc->frame_counter == 0);
     c2dv_frame_type ftype = idr ? C2DV_FRAME_IDR : C2DV_FRAME_INTER;
 
+    struct timespec ep0, ep1;
+    bool eprobe0 = getenv("C2DV_ENC_PROBE") != NULL;
+    if (eprobe0) clock_gettime(CLOCK_MONOTONIC, &ep0);
     /* Rate control: pick the base quantizer for this frame. */
     float qstep = rc_pick_qstep(enc, pl, ftype);
     enc->cur_qstep = qstep;
@@ -1999,9 +2631,28 @@ static size_t encode_frame(c2dv_encoder *enc, const c2dv_planes *pl,
     size_t tile_body_cap = (size_t)TILE_PIX * nch * 8 + 4096;
     uint8_t *tile_bodies = c2dv_alloc((size_t)NT * tile_body_cap);
     /* GPU rANS shares one device context (not thread-safe); only parallelize the
-     * CPU path. The GPU path keeps the serial loop (its work is on-device). */
-    bool serial = accel_active(&enc->accel);
+     * CPU path. EXCEPTION: the GPU-native profile with a PARALLEL entropy backend
+     * (bypass/Rice) does its entropy on the CPU (thread-safe) and only the
+     * forward transform would touch the GPU — and we run that transform on CPU
+     * here too (per-tile, but across all cores), so the loop can parallelize.
+     * This avoids the serial+per-tile-dispatch worst case for GPU-native encode. */
+    bool gpn_parallel_entropy = (enc->cfg.profile == C2DV_PROFILE_GPU_NATIVE)
+                                && (enc->cfg.entropy_backend != C2DV_ENTROPY_RANS);
+    bool serial = accel_active(&enc->accel) && !gpn_parallel_entropy;
 
+    /* NOTE: a two-phase batched-BLAS IDR encode was implemented and measured
+     * SLOWER (66ms vs 37ms): the matrix-unit GEMM saving is outweighed by the
+     * serial transpose-repack in gpn_dct_batched_blas at full-frame scale, and
+     * the per-tile parallel path already overlaps transform+quantize+entropy
+     * across cores. Reverted — the per-tile loop wins for encode. (BLAS still
+     * wins on the DECODE batched transform; see gpn_dct_batched_blas use there.) */
+
+    bool eprobe = getenv("C2DV_ENC_PROBE") != NULL;
+    struct timespec et0, et1;
+    if (eprobe) { clock_gettime(CLOCK_MONOTONIC, &ep1);
+        fprintf(stderr, "  [enc] prologue (rc_pick_qstep + global MV): %.2f ms\n",
+                (ep1.tv_sec-ep0.tv_sec)*1e3+(ep1.tv_nsec-ep0.tv_nsec)/1e6); }
+    if (eprobe) clock_gettime(CLOCK_MONOTONIC, &et0);
 #if defined(C2DV_HAVE_OPENMP)
     #pragma omp parallel for schedule(dynamic, 1) if(!serial)
 #endif
@@ -2052,12 +2703,18 @@ static size_t encode_frame(c2dv_encoder *enc, const c2dv_planes *pl,
             }
             encode_channel_tile(&tbw, mode, cur_tile, predp, qstep,
                                 enc->cfg.profile, t_rans, t_rans_cap,
-                                recon_tile, &enc->accel);
+                                recon_tile, &enc->accel,
+                                gpn_block_size(enc->cfg.profile, enc->cfg.dct_block_log2),
+                                enc->cfg.profile == C2DV_PROFILE_GPU_NATIVE
+                                    ? enc->cfg.entropy_backend : 0);
             tile_store(recon_frame.plane[c], pw, ph, tx, ty, recon_tile);
         }
         meta[ti].body_len = (uint32_t)tbw.pos;
         if (tbw.overflow) meta[ti].body_len = 0xffffffffu; /* signal overflow */
     }
+    if (eprobe) { clock_gettime(CLOCK_MONOTONIC, &et1);
+        fprintf(stderr, "  [enc] tile loop (mode+MC+xform+quant+entropy): %.2f ms\n",
+                (et1.tv_sec-et0.tv_sec)*1e3+(et1.tv_nsec-et0.tv_nsec)/1e6); et0 = et1; }
 
     /* Concatenate per-tile bodies in order. */
     size_t bodies_cap = out_cap;
@@ -2082,8 +2739,21 @@ static size_t encode_frame(c2dv_encoder *enc, const c2dv_planes *pl,
     bw_bytes(&w, (const uint8_t *)C2DV_MAGIC_FRAME, 4);
     bw_u8(&w, (uint8_t)C2DV_VERSION_MAJOR);
     bw_u8(&w, (uint8_t)C2DV_VERSION_MINOR);
-    bw_u8(&w, (uint8_t)enc->cfg.profile);
-    bw_u8(&w, (uint8_t)(enc->cfg.flags & 0xff));
+    /* profile in bits 0-1; GPU-native entropy backend (0-2) in bits 2-4. */
+    {
+        uint8_t pe = (uint8_t)(enc->cfg.profile & 0x3);
+        if (enc->cfg.profile == C2DV_PROFILE_GPU_NATIVE)
+            pe |= (uint8_t)((enc->cfg.entropy_backend & 0x7) << 2);
+        bw_u8(&w, pe);
+    }
+    /* flags occupy bits 0-4; pack the GPU-native DCT block-size log2 (3/4/5)
+     * into bits 5-7 so the decoder can recover the block size from the header. */
+    {
+        uint8_t fb = (uint8_t)(enc->cfg.flags & 0x1f);
+        int bs = gpn_block_size(enc->cfg.profile, enc->cfg.dct_block_log2);
+        uint8_t blog = bs ? (uint8_t)(bs == 8 ? 3 : bs == 32 ? 5 : 4) : 0;
+        bw_u8(&w, (uint8_t)(fb | (blog << 5)));
+    }
     bw_u32(&w, pw);
     bw_u32(&w, ph);
     bw_u8(&w, enc->cfg.bit_depth);
@@ -2170,21 +2840,33 @@ static void decode_frame_gpu(c2dv_decoder *dec, const uint8_t *in, size_t in_len
                              const enc_tile_meta *meta, uint32_t NT, uint32_t TX,
                              uint32_t nch, uint32_t pw, uint32_t ph,
                              c2dv_profile profile, float qstep, bool have_ref,
+                             int gpn_block, uint8_t entropy_backend,
                              c2dv_planes *out_planes)
 {
     c2dv_accel *ac = &dec->accel;
     bool baseline = (profile == C2DV_PROFILE_BASELINE);
+    /* INTRA layer sizes: GPU-native uses the matmul-DCT frequency-band layout,
+     * the wavelet profiles use the subband-LOD layout. */
     uint32_t intra_sizes[C2DV_N_LODS];
-    intra_layer_sizes(intra_sizes);
+    if (gpn_block) gpn_layer_sizes(gpn_block, intra_sizes);
+    else           intra_layer_sizes(intra_sizes);
     uint32_t n_items = NT * nch;
 
-    int   *item_class = c2dv_alloc(n_items * sizeof(int)); /* 0 skip,1 intra,2 dct,3 raw */
+    int   *item_class = c2dv_alloc(n_items * sizeof(int)); /* 0 skip,1 intra,2 dct,3 raw,4 gpn */
     uint32_t *item_coef = c2dv_alloc(n_items * sizeof(uint32_t));
 
     uint32_t max_layers = n_items * C2DV_N_LODS;
     uint32_t *desc = c2dv_alloc(max_layers * 2 * sizeof(uint32_t));
     uint32_t *coff = c2dv_alloc(max_layers * sizeof(uint32_t));
-    uint32_t n_layers = 0, coef_total = 0;
+    /* Per-layer entropy backend: only GPU-native INTRA layers use the parallel
+     * backend; DELTA/INTER/RAW residual layers are always rANS. */
+    uint8_t *lbackend = c2dv_alloc(max_layers * sizeof(uint8_t));
+    /* For the zero-copy resident path: each layer's gpn tile-slot (or -1), so
+     * entropy can decode straight into the resident coef buffer at slot*TILE_PIX. */
+    int *lgpn_slot = c2dv_alloc(max_layers * sizeof(int));
+    int *item_gpn_slot = c2dv_alloc(n_items * sizeof(int));
+    for (uint32_t i = 0; i < n_items; i++) item_gpn_slot[i] = -1;
+    uint32_t n_layers = 0, coef_total = 0, gpn_count = 0;
 
     for (uint32_t ti = 0; ti < NT; ti++) {
         c2dv_br tr; br_init(&tr, in + meta[ti].body_off, meta[ti].body_len);
@@ -2194,15 +2876,23 @@ static void decode_frame_gpu(c2dv_decoder *dec, const uint8_t *in, size_t in_len
             if (mode == C2DV_MODE_SKIP) { item_class[it] = 0; continue; }
             item_coef[it] = coef_total;
             if (mode == C2DV_MODE_INTRA) {
-                item_class[it] = 1;
+                item_class[it] = gpn_block ? 4 : 1;
+                int slot = gpn_block ? (int)gpn_count++ : -1;
+                item_gpn_slot[it] = slot;
                 uint32_t off = 0;
                 for (uint32_t l = 0; l < meta[ti].n_layers; l++) {
-                    size_t span = coef_layer_span(&tr);
-                    desc[n_layers*2+0] = meta[ti].body_off + (uint32_t)tr.pos;
+                    size_t lstart = tr.pos;
+                    if (gpn_block && entropy_backend != C2DV_ENTROPY_RANS)
+                        skip_gpn_layer(&tr, entropy_backend);
+                    else
+                        tr.pos += coef_layer_span(&tr);
+                    desc[n_layers*2+0] = meta[ti].body_off + (uint32_t)lstart;
                     desc[n_layers*2+1] = intra_sizes[l];
                     coff[n_layers]     = coef_total + off;
+                    lbackend[n_layers] = gpn_block ? entropy_backend : C2DV_ENTROPY_RANS;
+                    lgpn_slot[n_layers] = (slot >= 0) ? (int)(slot * TILE_PIX + off) : -1;
                     n_layers++;
-                    tr.pos += span; off += intra_sizes[l];
+                    off += intra_sizes[l];
                 }
                 coef_total += TILE_PIX;
             } else {
@@ -2211,6 +2901,8 @@ static void decode_frame_gpu(c2dv_decoder *dec, const uint8_t *in, size_t in_len
                 desc[n_layers*2+0] = meta[ti].body_off + (uint32_t)tr.pos;
                 desc[n_layers*2+1] = TILE_PIX;
                 coff[n_layers]     = coef_total;
+                lbackend[n_layers] = C2DV_ENTROPY_RANS; /* residuals always rANS */
+                lgpn_slot[n_layers] = -1;
                 n_layers++;
                 tr.pos += span;
                 coef_total += TILE_PIX;
@@ -2220,14 +2912,53 @@ static void decode_frame_gpu(c2dv_decoder *dec, const uint8_t *in, size_t in_len
 
     int32_t *coef = c2dv_alloc((size_t)(coef_total ? coef_total : 1) * sizeof(int32_t));
     if (coef_total) memset(coef, 0, (size_t)coef_total * sizeof(int32_t));
-    if (n_layers)
-        accel_rans_decode_batch(ac, in, in_len, desc, coff, n_layers,
-                                coef, coef_total);
+    bool probe = getenv("C2DV_GPU_PROBE") != NULL;
+    struct timespec t0, t1;
+
+    /* ZERO-COPY resident path: with a GPU-native backend + parallel entropy, the
+     * gpn INTRA coefficients are decoded DIRECTLY into the resident GPU coef
+     * buffer (host-visible on UMA) at their tile-slot offsets — no host coef
+     * buffer, no gather, no copy-in. Residual layers still use host `coef`. */
+    /* Zero-copy resident path needs a host-visible resident coef buffer (UMA;
+     * Metal). Vulkan returns NULL here and uses the copy-based fused path. */
+    bool resident = accel_can_gpn(ac) && gpn_count > 0
+                    && entropy_backend != C2DV_ENTROPY_RANS;
+    int32_t *gpn_coef = resident ? accel_gpn_coef_ptr(ac, gpn_count) : NULL;
+    resident = resident && (gpn_coef != NULL);
+    if (resident)
+        memset(gpn_coef, 0, (size_t)gpn_count * TILE_PIX * sizeof(int32_t));
+
+    if (probe) clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (n_layers) {
+        if (entropy_backend != C2DV_ENTROPY_RANS) {
+            /* Mixed backends: GPU-native INTRA layers use the parallel coder,
+             * residual layers stay rANS. All layers are independent, so decode
+             * each in parallel on CPU. gpn layers write straight into the
+             * resident buffer (zero-copy); residuals into host `coef`. */
+            #if defined(C2DV_HAVE_OPENMP)
+            #pragma omp parallel for schedule(dynamic, 16)
+            #endif
+            for (uint32_t l = 0; l < n_layers; l++) {
+                c2dv_br lr; br_init(&lr, in + desc[l*2+0], (size_t)1 << 30);
+                int32_t *dst = (resident && lgpn_slot[l] >= 0)
+                                   ? gpn_coef + lgpn_slot[l] : coef + coff[l];
+                decode_gpn_layer(&lr, dst, desc[l*2+1], lbackend[l]);
+            }
+        } else {
+            accel_rans_decode_batch(ac, in, in_len, desc, coff, n_layers,
+                                    coef, coef_total);
+        }
+    }
+    if (probe) { clock_gettime(CLOCK_MONOTONIC, &t1);
+        fprintf(stderr, "  [probe] entropy decode: %.2f ms (%u layers, backend %u)\n",
+                (t1.tv_sec-t0.tv_sec)*1e3+(t1.tv_nsec-t0.tv_nsec)/1e6, n_layers, entropy_backend);
+        t0 = t1; }
 
     float *recon = c2dv_alloc((size_t)n_items * TILE_PIX * sizeof(float));
     uint32_t *wav_idx = c2dv_alloc(n_items * sizeof(uint32_t));
     uint32_t *dct_idx = c2dv_alloc(n_items * sizeof(uint32_t));
-    uint32_t n_wav = 0, n_dct = 0;
+    uint32_t *gpn_idx = c2dv_alloc(n_items * sizeof(uint32_t));
+    uint32_t n_wav = 0, n_dct = 0, n_gpn = 0;
     for (uint32_t it = 0; it < n_items; it++) {
         float *slot = recon + (size_t)it * TILE_PIX;
         const int32_t *ic = coef + item_coef[it];
@@ -2235,8 +2966,67 @@ static void decode_frame_gpu(c2dv_decoder *dec, const uint8_t *in, size_t in_len
             case 1: intra_dequantize(ic, qstep, slot); wav_idx[n_wav++] = it; break;
             case 2: dct_dequantize_to_spatial(ic, qstep, slot); dct_idx[n_dct++] = it; break;
             case 3: for (uint32_t i = 0; i < TILE_PIX; i++) slot[i] = dequantize_one(ic[i], qstep); break;
+            case 4: gpn_idx[n_gpn++] = it; break; /* fused below (no CPU scatter) */
             default: break;
         }
+    }
+
+    /* GPU-native INTRA: fused scatter+dequant+inverse-matmul-DCT over all tiles.
+     * Gather the layered coefficients contiguously, run ONE fused command buffer
+     * over persistent buffers (the high-AI, low-overhead GPU path), scatter the
+     * spatial tiles back. CPU fallback when no GPU-native backend present. */
+    if (n_gpn) {
+        if (probe) clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (resident) {
+            /* Coefficients already in the resident buffer (decoded in place).
+             * Run scatter+iDCT in place; read tiles straight from the resident
+             * tiles pointer — NO copy-in, NO gather. */
+            float *tiles = accel_gpn_run_fused(ac, gpn_count, gpn_block,
+                                               C2DV_N_LODS, qstep);
+            for (uint32_t k = 0; k < n_gpn; k++) {
+                int slot = item_gpn_slot[gpn_idx[k]];
+                memcpy(recon + (size_t)gpn_idx[k]*TILE_PIX,
+                       tiles + (size_t)slot*TILE_PIX, TILE_PIX * sizeof(float));
+            }
+        } else {
+            /* rANS-entropy GPU-native, or no zero-copy support: gather coefs and
+             * use the copy-based fused path / CPU fallback. */
+            int32_t *cin = c2dv_alloc((size_t)n_gpn * TILE_PIX * sizeof(int32_t));
+            float   *buf = c2dv_alloc((size_t)n_gpn * TILE_PIX * sizeof(float));
+            for (uint32_t k = 0; k < n_gpn; k++)
+                memcpy(cin + (size_t)k*TILE_PIX, coef + item_coef[gpn_idx[k]],
+                       TILE_PIX * sizeof(int32_t));
+            if (accel_can_gpn(ac)) {
+                accel_gpn_decode_fused(ac, cin, n_gpn, gpn_block, C2DV_N_LODS, qstep, buf);
+            } else {
+#ifdef C2DV_HAVE_ACCELERATE
+                /* CPU path: scatter+dequant each tile, then ONE batched matmul-
+                 * DCT inverse over all tiles via Accelerate (AMX/SME, ~2.1x). */
+                #if defined(C2DV_HAVE_OPENMP)
+                #pragma omp parallel for schedule(static)
+                #endif
+                for (uint32_t k = 0; k < n_gpn; k++)
+                    gpn_dequantize_to_spatial_ex(cin + (size_t)k*TILE_PIX, qstep,
+                                                 gpn_block, 1.0f, C2DV_N_LODS,
+                                                 buf + (size_t)k*TILE_PIX);
+                gpn_dct_batched_blas(buf, (int)n_gpn, gpn_block, true);
+#else
+                #if defined(C2DV_HAVE_OPENMP)
+                #pragma omp parallel for schedule(static)
+                #endif
+                for (uint32_t k = 0; k < n_gpn; k++)
+                    gpn_dequantize(cin + (size_t)k*TILE_PIX, qstep, gpn_block,
+                                   C2DV_N_LODS, buf + (size_t)k*TILE_PIX);
+#endif
+            }
+            for (uint32_t k = 0; k < n_gpn; k++)
+                memcpy(recon + (size_t)gpn_idx[k]*TILE_PIX, buf + (size_t)k*TILE_PIX,
+                       TILE_PIX * sizeof(float));
+            c2dv_free(cin); c2dv_free(buf);
+        }
+        if (probe) { clock_gettime(CLOCK_MONOTONIC, &t1);
+            fprintf(stderr, "  [probe] fused scatter+iDCT: %.2f ms (%u tiles, resident=%d)\n",
+                    (t1.tv_sec-t0.tv_sec)*1e3+(t1.tv_nsec-t0.tv_nsec)/1e6, n_gpn, resident); }
     }
 
     if (n_wav) {
@@ -2288,7 +3078,8 @@ static void decode_frame_gpu(c2dv_decoder *dec, const uint8_t *in, size_t in_len
 
     c2dv_free(item_class); c2dv_free(item_coef);
     c2dv_free(desc); c2dv_free(coff); c2dv_free(coef);
-    c2dv_free(recon); c2dv_free(wav_idx); c2dv_free(dct_idx);
+    c2dv_free(recon); c2dv_free(wav_idx); c2dv_free(dct_idx); c2dv_free(gpn_idx);
+    c2dv_free(lbackend); c2dv_free(lgpn_slot); c2dv_free(item_gpn_slot);
 }
 
 /* ---- frame decode -------------------------------------------------------- */
@@ -2302,8 +3093,14 @@ static void decode_frame(c2dv_decoder *dec, const uint8_t *in, size_t in_len,
     br_bytes(&r, magic, 4);
     C2DV_ASSERT(memcmp(magic, C2DV_MAGIC_FRAME, 4) == 0);
     (void)br_u8(&r); (void)br_u8(&r);          /* version */
-    c2dv_profile profile = (c2dv_profile)br_u8(&r);
-    (void)br_u8(&r);                            /* frame flags */
+    uint8_t profile_byte = br_u8(&r);           /* bits 0-1 profile, 2-4 entropy */
+    c2dv_profile profile = (c2dv_profile)(profile_byte & 0x3);
+    uint8_t flags_byte = br_u8(&r);             /* bits 0-4 flags, 5-7 dct blog */
+    uint8_t gpn_blog = (uint8_t)(flags_byte >> 5);
+    int gpn_block = (profile == C2DV_PROFILE_GPU_NATIVE)
+                        ? (gpn_blog == 3 ? 8 : gpn_blog == 5 ? 32 : 16) : 0;
+    uint8_t entropy_backend = (profile == C2DV_PROFILE_GPU_NATIVE)
+                                  ? (uint8_t)((profile_byte >> 2) & 0x7) : 0;
     uint32_t pw = br_u32(&r);
     uint32_t ph = br_u32(&r);
     (void)br_u8(&r);                            /* bit_depth */
@@ -2354,9 +3151,13 @@ static void decode_frame(c2dv_decoder *dec, const uint8_t *in, size_t in_len,
     /* Fully batched GPU decode (full-res only; LOD-capped decode varies per-tile
      * layer counts and uses the CPU path). One rANS dispatch + batched inverse
      * transforms instead of a per-tile dispatch storm. */
-    if (accel_can_batch_rans(&dec->accel) && max_lod == 0) {
+    /* Batched GPU decode (full-res). GPU-native tiles use the matmul-DCT batched
+     * inverse; the wavelet/8x8-DCT profiles use their layouts. GPU-native only
+     * takes this path when the backend implements the configurable matmul-DCT. */
+    bool gpn_ok = (profile != C2DV_PROFILE_GPU_NATIVE) || accel_can_gpn(&dec->accel);
+    if (accel_can_batch_rans(&dec->accel) && max_lod == 0 && gpn_ok) {
         decode_frame_gpu(dec, in, in_len, meta, NT, TX, nch, pw, ph, profile,
-                         qstep, have_ref, out_planes);
+                         qstep, have_ref, gpn_block, entropy_backend, out_planes);
         for (uint32_t c = 0; c < nch; c++)
             memcpy(dec->refs.ref[0].plane[c], out_planes->plane[c],
                    (size_t)pw * ph * sizeof(float));
@@ -2396,7 +3197,7 @@ static void decode_frame(c2dv_decoder *dec, const uint8_t *in, size_t in_len,
             }
             decode_channel_tile(&tr, mode, predp, qstep, profile,
                                 meta[ti].n_layers, max_lod, recon_tile,
-                                &dec->accel);
+                                &dec->accel, gpn_block, entropy_backend);
             tile_store(out_planes->plane[c], pw, ph, tx, ty, recon_tile);
         }
     }

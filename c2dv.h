@@ -100,7 +100,24 @@ typedef enum c2dv_profile {
     C2DV_PROFILE_MAIN = 1,
     /* + deringing, per-tile 4:4:4 chroma, side-info layers, all tools. */
     C2DV_PROFILE_HIGH = 2,
+    /* GPU-native: separable matmul-DCT transform (8/16/32, no serial lifting
+     * recurrence) + slotted parallel rANS (many independent fixed-budget
+     * streams). Designed for high arithmetic intensity so it fills GPU ALUs and
+     * CPU SIMD lanes alike; the whole decode runs in one fused command buffer
+     * over device-resident buffers. Coexists with the wavelet profiles above;
+     * those remain the reference/fallback. See dct_block_log2 below. */
+    C2DV_PROFILE_GPU_NATIVE = 3,
 } c2dv_profile;
+
+/* Entropy coder for the GPU-native profile. rANS is serial-per-stream (great on
+ * CPU, a bottleneck on GPU); the others are parallel-by-construction so every
+ * coefficient decodes independently — the key to a 100%-GPU decode that can beat
+ * the CPU. Ignored by the wavelet profiles (which always use rANS). */
+typedef enum c2dv_entropy_backend {
+    C2DV_ENTROPY_RANS   = 0, /* interleaved rANS (serial; CPU-optimal, A/B base)  */
+    C2DV_ENTROPY_BYPASS = 1, /* fixed bits-per-coef packing (max-parallel, worst RD)*/
+    C2DV_ENTROPY_RICE   = 2, /* Rice/Golomb + parallel prefix-sum offsets          */
+} c2dv_entropy_backend;
 
 /* ------------------------------------------------------------------------- */
 /* Per-tile coding modes                                                     */
@@ -183,6 +200,17 @@ typedef struct c2dv_encoder_config {
     uint32_t gdr_period;
 
     uint8_t bit_depth; /* 8, 10, or 12; internal pipeline runs at >= this     */
+
+    /* GPU-native profile only: log2 of the matmul-DCT block size.
+     * 3 => 8x8, 4 => 16x16 (default/balanced), 5 => 32x32. Larger blocks =
+     * higher arithmetic intensity + better RD on smooth content but more
+     * blocking on edges. 0 => use the default (16x16). Ignored by other
+     * profiles. */
+    uint8_t dct_block_log2;
+
+    /* GPU-native profile only: which entropy coder to use (see
+     * c2dv_entropy_backend). 0 = rANS (default). */
+    uint8_t entropy_backend;
 } c2dv_encoder_config;
 
 /* ------------------------------------------------------------------------- */

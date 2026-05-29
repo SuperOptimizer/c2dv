@@ -1,0 +1,76 @@
+#version 450
+/* GPU-native scatter+dequant: layered coefficients -> spatial plane, mirroring
+ * gpn_dequantize_to_spatial (c2dv.c) and gpn_scatter_dequant (Metal). One
+ * workgroup per tile; per-in-block-position layer mapping precomputed once in
+ * shared memory (O(1) lookup, not the O(N^2) naive scan).
+ *
+ * Correctness-ready for discrete GPUs; CPU path is the reference. */
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Coef  { int   coef[]; };
+layout(std430, binding = 1) buffer Tiles { float outp[]; };
+layout(push_constant) uniform Push { uint n_tiles; uint blkN; uint apply_layers; float qstep; } pc;
+
+const int GPN_N_LODS = 6;
+
+float gpn_qstep_at(float q, int cx, int cy) {
+    if (cx == 0 && cy == 0) return q * 0.5;
+    int freq = cx + cy;
+    return q * (1.0 + 0.18 * float(freq));
+}
+uint gpn_layer_of(int cx, int cy, int N) {
+    if (cx == 0 && cy == 0) return 0u;
+    int freq = cx + cy, maxf = 2 * (N - 1);
+    uint l = 1u + uint((freq - 1) * (GPN_N_LODS - 1) / maxf);
+    return (l >= uint(GPN_N_LODS)) ? uint(GPN_N_LODS - 1) : l;
+}
+
+shared uint  tg_layer[1024];
+shared uint  tg_earlier[1024];
+shared uint  tg_perblk[GPN_N_LODS];
+shared int   tg_lbase[GPN_N_LODS];
+
+void main() {
+    uint tile = gl_WorkGroupID.x;
+    if (tile >= pc.n_tiles) return;
+    int N = int(pc.blkN);
+    int bpr = TILE_N / N;
+    int nblk = bpr * bpr;
+    int NN = N * N;
+    uint lid = gl_LocalInvocationID.x;
+    uint tgsz = gl_WorkGroupSize.x;
+
+    if (lid == 0u) {
+        int cnt[GPN_N_LODS];
+        for (int l = 0; l < GPN_N_LODS; l++) cnt[l] = 0;
+        for (int inblk = 0; inblk < NN; inblk++) {
+            int cy = inblk / N, cx = inblk % N;
+            uint l = gpn_layer_of(cx, cy, N);
+            tg_layer[inblk] = l;
+            tg_earlier[inblk] = uint(cnt[l]);
+            cnt[l]++;
+        }
+        for (int l = 0; l < GPN_N_LODS; l++) tg_perblk[l] = uint(cnt[l]);
+        int acc = 0;
+        for (int l = 0; l < GPN_N_LODS; l++) { tg_lbase[l] = acc; acc += cnt[l] * nblk; }
+    }
+    barrier();
+
+    uint tilecoef = tile * uint(TILE_PIX);
+    for (uint e = lid; e < uint(TILE_PIX); e += tgsz) {
+        int blk = int(e) / NN;
+        int inblk = int(e) % NN;
+        int cy = inblk / N, cx = inblk % N;
+        uint l = tg_layer[inblk];
+        int in_layer_idx = blk * int(tg_perblk[l]) + int(tg_earlier[inblk]);
+        int q = (l < pc.apply_layers) ? coef[tilecoef + uint(tg_lbase[l] + in_layer_idx)] : 0;
+        int bx = (blk % bpr) * N, by = (blk / bpr) * N;
+        int px = bx + cx, py = by + cy;
+        float v = (l < pc.apply_layers) ? dequantize_one(q, gpn_qstep_at(pc.qstep, cx, cy)) : 0.0;
+        outp[tilecoef + uint(py * TILE_N + px)] = v;
+    }
+}

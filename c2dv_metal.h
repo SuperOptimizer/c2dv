@@ -31,6 +31,35 @@ typedef enum c2dv_metal_wavelet { C2DV_METAL_DWT_97 = 0, C2DV_METAL_DWT_53 = 1 }
 void c2dv_metal_dwt_inverse(c2dv_metal *m, float *tiles, uint32_t n_tiles,
                             c2dv_metal_wavelet w, uint32_t apply_levels);
 void c2dv_metal_dct_inverse(c2dv_metal *m, float *tiles, uint32_t n_tiles);
+
+/* GPU-native profile: configurable separable matmul-DCT over all tiles in place.
+ * blkN in {8,16,32}. Forward on encode, inverse on decode. Output matches the
+ * CPU gpn_dct_{fwd,inv}_tile within float tolerance. */
+void c2dv_metal_gpn_dct_inverse(c2dv_metal *m, float *tiles, uint32_t n_tiles, uint32_t blkN);
+void c2dv_metal_gpn_dct_forward(c2dv_metal *m, float *tiles, uint32_t n_tiles, uint32_t blkN);
+
+/* Fused GPU-native INTRA decode: scatter+dequant (layered int32 coef -> spatial)
+ * + inverse matmul-DCT in ONE command buffer over PERSISTENT shared buffers.
+ * coef = n_tiles*16384 int32; out = n_tiles*16384 float. apply_layers caps the
+ * frequency bands used (graceful LOD). Removes the per-call alloc/copy + per-
+ * dispatch submit latency. */
+void c2dv_metal_gpn_decode_fused(c2dv_metal *m, const int32_t *coef,
+                                 uint32_t n_tiles, uint32_t blkN,
+                                 uint32_t apply_layers, float qstep, float *out);
+
+/* Zero-copy fused path (UMA): get the resident coef buffer's host pointer,
+ * decode entropy straight into it, run the fused passes in place, then read the
+ * returned host-visible tiles pointer directly — no host<->device memcpy. */
+int32_t *c2dv_metal_gpn_coef_ptr(c2dv_metal *m, uint32_t n_tiles);
+float   *c2dv_metal_gpn_run_fused(c2dv_metal *m, uint32_t n_tiles, uint32_t blkN,
+                                  uint32_t apply_layers, float qstep);
+
+/* Async double-buffered (multi-frame pipelining): coef_ptr_slot -> fill entropy
+ * -> submit_slot (no wait) -> do other CPU work -> wait_slot (block + read). */
+int32_t *c2dv_metal_gpn_coef_ptr_slot(c2dv_metal *m, uint32_t slot, uint32_t n_tiles);
+void     c2dv_metal_gpn_submit_slot(c2dv_metal *m, uint32_t slot, uint32_t n_tiles,
+                                    uint32_t blkN, uint32_t apply_layers, float qstep);
+float   *c2dv_metal_gpn_wait_slot(c2dv_metal *m, uint32_t slot);
 void c2dv_metal_dequantize (c2dv_metal *m, const int32_t *coef, float *tiles,
                             uint32_t n_tiles, uint32_t layout_id, float qstep);
 void c2dv_metal_motion_comp(c2dv_metal *m, const float *ref_plane, uint32_t pw,

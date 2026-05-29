@@ -1,0 +1,59 @@
+#version 450
+/* GPU-native cooperative inverse matmul-DCT (8/16/32). One workgroup per NxN
+ * block, one thread per coefficient; block + intermediate + basis in shared
+ * memory (no register spill). Grid.x = total blocks across all tiles. Mirrors
+ * gpn_dct_inverse_tg in metal/c2dv_decode.metal and gpn_dct_inv_block in c2dv.c.
+ *
+ * Correctness-ready for discrete GPUs (Vulkan). Not perf-validated on the dev
+ * Mac (no ICD); the CPU path stays the reference. */
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 1024) in;   /* up to 32*32 threads per block */
+
+layout(std430, binding = 0) buffer Planes { float data[]; };
+layout(push_constant) uniform Push { uint n_tiles; uint blkN; uint blocks_per_tile; } pc;
+
+shared float D[1024];   /* N*N basis      */
+shared float C[1024];   /* block coefs    */
+shared float T[1024];   /* Dt*C intermed. */
+
+float gbasis(int k, int n, int N) {
+    float ck = (k == 0) ? sqrt(1.0 / float(N)) : sqrt(2.0 / float(N));
+    return ck * cos(3.14159265358979 * float(2*n + 1) * float(k) / float(2 * N));
+}
+
+void main() {
+    int N = int(pc.blkN);
+    int NN = N * N;
+    uint bpt = pc.blocks_per_tile;
+    uint gblk = gl_WorkGroupID.x;
+    uint tile = gblk / bpt, blk = gblk % bpt;
+    if (tile >= pc.n_tiles) return;
+    int bpr = TILE_N / N;
+    uint base = tile * uint(TILE_PIX);
+    int bx = int(blk % uint(bpr)) * N;
+    int by = int(blk / uint(bpr)) * N;
+    uint lid = gl_LocalInvocationID.x;
+
+    if (int(lid) < NN) {
+        int k = int(lid) / N, n = int(lid) % N;
+        D[lid] = gbasis(k, n, N);
+        C[lid] = data[base + uint((by + k) * TILE_N + (bx + n))];
+    }
+    barrier();
+    if (int(lid) < NN) {
+        int u = int(lid) % N, y = int(lid) / N;
+        float acc = 0.0;
+        for (int v = 0; v < N; v++) acc += C[v*N+u] * D[v*N+y];
+        T[y*N+u] = acc;
+    }
+    barrier();
+    if (int(lid) < NN) {
+        int x = int(lid) % N, y = int(lid) / N;
+        float acc = 0.0;
+        for (int u = 0; u < N; u++) acc += T[y*N+u] * D[u*N+x];
+        data[base + uint((by+y)*TILE_N + (bx+x))] = acc;
+    }
+}

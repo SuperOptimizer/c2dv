@@ -409,6 +409,193 @@ size_t c2dv_test_cpu_encode_layer(const int32_t *coef, uint32_t n,
                                   uint8_t *out, size_t out_cap);
 void   c2dv_test_cpu_decode_layer(const uint8_t *in, size_t len, int32_t *coef,
                                   uint32_t n);
+void   c2dv_test_gpn_dct_fwd_tile(float *plane, int N);
+void   c2dv_test_gpn_dct_inv_tile(float *plane, int N);
+int    c2dv_test_gpn_dct_blas(float *tiles, int n_tiles, int N, int inverse);
+
+/* The batched Accelerate/BLAS matmul-DCT (AMX/SME) must match the scalar
+ * per-block transform within float tolerance, for fwd and inv, all block sizes. */
+static void test_gpn_dct_blas(void)
+{
+    printf("test: matmul-DCT batched Accelerate/BLAS (AMX/SME) vs scalar\n");
+    const int side = 128, pix = side * side, NT = 3;
+    float *orig = malloc((size_t)NT * pix * sizeof(float));
+    float *sca  = malloc((size_t)NT * pix * sizeof(float));
+    float *bla  = malloc((size_t)NT * pix * sizeof(float));
+    for (int i = 0; i < NT * pix; i++) {
+        uint32_t r = (uint32_t)i * 2654435761u;
+        orig[i] = ((int)(r >> 9) - (1 << 22)) / (float)(1 << 19);
+    }
+    int sizes[3] = { 8, 16, 32 };
+    for (int s = 0; s < 3; s++) {
+        int N = sizes[s];
+        /* forward: scalar per-tile vs batched BLAS over all tiles */
+        memcpy(sca, orig, (size_t)NT*pix*sizeof(float));
+        for (int t = 0; t < NT; t++) c2dv_test_gpn_dct_fwd_tile(sca + t*pix, N);
+        memcpy(bla, orig, (size_t)NT*pix*sizeof(float));
+        int have = c2dv_test_gpn_dct_blas(bla, NT, N, 0);
+        if (!have) { printf("  (Accelerate not built — BLAS path skipped)\n"); break; }
+        float fe = 0; for (int i = 0; i < NT*pix; i++) fe = fmaxf(fe, fabsf(sca[i]-bla[i]));
+        CHECK(fe < 1e-2f, "N=%d forward BLAS-vs-scalar max err %.2e", N, fe);
+        /* inverse */
+        for (int t = 0; t < NT; t++) c2dv_test_gpn_dct_inv_tile(sca + t*pix, N);
+        c2dv_test_gpn_dct_blas(bla, NT, N, 1);
+        float ie = 0; for (int i = 0; i < NT*pix; i++) ie = fmaxf(ie, fabsf(sca[i]-bla[i]));
+        CHECK(ie < 1e-2f, "N=%d inverse BLAS-vs-scalar max err %.2e", N, ie);
+    }
+    free(orig); free(sca); free(bla);
+}
+
+/* GPU-native matmul-DCT must self-invert (forward then inverse == identity)
+ * within float tolerance, for every supported block size. */
+/* End-to-end GPU-native profile round-trip for each block size: IDR + a moving
+ * sequence must decode to reasonable PSNR, and the reference codec must be
+ * unaffected (checked by the other tests). */
+static void test_gpu_native_profile(void)
+{
+    printf("test: GPU-native profile round-trip (8/16/32)\n");
+    uint32_t w = 256, h = 256;
+    uint8_t *src = malloc((size_t)w * h * 4);
+    uint8_t *dst = malloc((size_t)w * h * 4);
+    int blogs[3] = { 3, 4, 5 };
+    for (int s = 0; s < 3; s++) {
+        c2dv_encoder_config ec = {
+            .width = w, .height = h, .input_fmt = C2DV_FMT_RGBA8,
+            .profile = C2DV_PROFILE_GPU_NATIVE, .flags = C2DV_FLAG_COLOR_YCOCG,
+            .quality = 75.0f, .framerate_num = 60, .framerate_den = 1,
+            .bit_depth = 8, .dct_block_log2 = (uint8_t)blogs[s],
+            .entropy_backend = C2DV_ENTROPY_RANS,
+        };
+        c2dv_encoder *enc = c2dv_encoder_new(&ec);
+        c2dv_decoder_config dc = { .output_fmt = C2DV_FMT_RGBA8, .bit_depth = 8 };
+        c2dv_decoder *dec = c2dv_decoder_new(&dc);
+        size_t cap = c2dv_encoder_max_size(enc);
+        uint8_t *bs = malloc(cap);
+
+        double worst = 99.0; size_t idr_bytes = 0;
+        for (int f = 0; f < 4; f++) {
+            gen_frame(src, w, h, f);
+            size_t n = c2dv_encoder_encode(enc, src, NULL, bs, cap);
+            CHECK(n > 0, "N=%d encode frame %d", 1 << blogs[s], f);
+            if (f == 0) idr_bytes = n;
+            c2dv_decoder_decode(dec, bs, n, dst);
+            double p = psnr_rgba(src, dst, w, h);
+            if (p < worst) worst = p;
+        }
+        printf("  N=%d: worst PSNR=%.2f dB, IDR=%zu bytes (%.2f bpp)\n",
+               1 << blogs[s], worst, idr_bytes, (double)idr_bytes * 8 / (w * h));
+        CHECK(worst > 28.0, "N=%d GPU-native PSNR > 28 dB (got %.2f)",
+              1 << blogs[s], worst);
+        free(bs); c2dv_encoder_free(enc); c2dv_decoder_free(dec);
+    }
+    free(src); free(dst);
+}
+
+/* Each parallel entropy backend (bypass, Rice) must round-trip end-to-end and
+ * stay within the RD budget; reports bytes so we can compare RD vs rANS. */
+static void test_entropy_backends(void)
+{
+    printf("test: GPU-native entropy backends (rANS / bypass / Rice)\n");
+    uint32_t w = 256, h = 256;
+    uint8_t *src = malloc((size_t)w * h * 4);
+    uint8_t *dst = malloc((size_t)w * h * 4);
+    const char *names[3] = { "rANS", "bypass", "Rice" };
+    int backends[3] = { C2DV_ENTROPY_RANS, C2DV_ENTROPY_BYPASS, C2DV_ENTROPY_RICE };
+    for (int b = 0; b < 3; b++) {
+        c2dv_encoder_config ec = {
+            .width = w, .height = h, .input_fmt = C2DV_FMT_RGBA8,
+            .profile = C2DV_PROFILE_GPU_NATIVE, .flags = C2DV_FLAG_COLOR_YCOCG,
+            .quality = 75.0f, .framerate_num = 60, .framerate_den = 1,
+            .bit_depth = 8, .dct_block_log2 = 4,
+            .entropy_backend = (uint8_t)backends[b],
+        };
+        c2dv_encoder *enc = c2dv_encoder_new(&ec);
+        c2dv_decoder_config dc = { .output_fmt = C2DV_FMT_RGBA8, .bit_depth = 8 };
+        c2dv_decoder *dec = c2dv_decoder_new(&dc);
+        size_t cap = c2dv_encoder_max_size(enc);
+        uint8_t *bs = malloc(cap);
+        double worst = 99.0; size_t idr_bytes = 0;
+        for (int f = 0; f < 3; f++) {
+            gen_frame(src, w, h, f);
+            size_t n = c2dv_encoder_encode(enc, src, NULL, bs, cap);
+            CHECK(n > 0, "%s encode frame %d", names[b], f);
+            if (f == 0) idr_bytes = n;
+            c2dv_decoder_decode(dec, bs, n, dst);
+            double p = psnr_rgba(src, dst, w, h);
+            if (p < worst) worst = p;
+        }
+        printf("  %-6s: worst PSNR=%.2f dB, IDR=%zu bytes (%.2f bpp)\n",
+               names[b], worst, idr_bytes, (double)idr_bytes * 8 / (w * h));
+        CHECK(worst > 28.0, "%s round-trips > 28 dB (got %.2f)", names[b], worst);
+        free(bs); c2dv_encoder_free(enc); c2dv_decoder_free(dec);
+    }
+    free(src); free(dst);
+}
+
+static void test_gpn_dct_roundtrip(void)
+{
+    printf("test: GPU-native matmul-DCT self-inverts (8/16/32)\n");
+    const int side = 128;
+    float *orig = malloc(side * side * sizeof(float));
+    float *work = malloc(side * side * sizeof(float));
+    for (int i = 0; i < side * side; i++) {
+        uint32_t r = (uint32_t)i * 2654435761u;
+        orig[i] = ((int)(r >> 9) - (1 << 22)) / (float)(1 << 19); /* ~[-8,8] */
+    }
+    int sizes[3] = { 8, 16, 32 };
+    for (int s = 0; s < 3; s++) {
+        memcpy(work, orig, side * side * sizeof(float));
+        c2dv_test_gpn_dct_fwd_tile(work, sizes[s]);
+        c2dv_test_gpn_dct_inv_tile(work, sizes[s]);
+        float maxerr = 0.0f;
+        for (int i = 0; i < side * side; i++) {
+            float e = fabsf(work[i] - orig[i]);
+            if (e > maxerr) maxerr = e;
+        }
+        CHECK(maxerr < 1e-3f, "N=%d round-trip max err %.2e < 1e-3", sizes[s], maxerr);
+    }
+    free(orig); free(work);
+}
+
+/* Lockstep: the Metal matmul-DCT must match the CPU matmul-DCT within float
+ * tolerance, for every block size and both directions. */
+static void test_gpn_dct_metal_vs_cpu(void)
+{
+    printf("test: GPU-native matmul-DCT Metal vs CPU (8/16/32)\n");
+    if (!c2dv_metal_available()) {
+        printf("  (no Metal device — Metal matmul-DCT skipped)\n");
+        return;
+    }
+    c2dv_metal *m = c2dv_metal_new();
+    CHECK(m != NULL, "metal context for matmul-DCT");
+    if (!m) return;
+    const int side = 128, pix = side * side;
+    float *orig = malloc(pix * sizeof(float));
+    float *cpu  = malloc(pix * sizeof(float));
+    float *gpu  = malloc(pix * sizeof(float));
+    for (int i = 0; i < pix; i++) {
+        uint32_t r = (uint32_t)i * 2654435761u;
+        orig[i] = ((int)(r >> 9) - (1 << 22)) / (float)(1 << 19);
+    }
+    int sizes[3] = { 8, 16, 32 };
+    for (int s = 0; s < 3; s++) {
+        int N = sizes[s];
+        /* forward */
+        memcpy(cpu, orig, pix * sizeof(float));
+        c2dv_test_gpn_dct_fwd_tile(cpu, N);
+        memcpy(gpu, orig, pix * sizeof(float));
+        c2dv_metal_gpn_dct_forward(m, gpu, 1, (uint32_t)N);
+        float fe = 0; for (int i = 0; i < pix; i++) fe = fmaxf(fe, fabsf(cpu[i]-gpu[i]));
+        CHECK(fe < 1e-3f, "N=%d forward Metal-vs-CPU max err %.2e", N, fe);
+        /* inverse (of the forward coefficients) */
+        c2dv_test_gpn_dct_inv_tile(cpu, N);
+        c2dv_metal_gpn_dct_inverse(m, gpu, 1, (uint32_t)N);
+        float ie = 0; for (int i = 0; i < pix; i++) ie = fmaxf(ie, fabsf(cpu[i]-gpu[i]));
+        CHECK(ie < 1e-3f, "N=%d inverse Metal-vs-CPU max err %.2e", N, ie);
+    }
+    free(orig); free(cpu); free(gpu);
+    c2dv_metal_free(m);
+}
 
 static void test_gpu_rans(void)
 {
@@ -508,6 +695,11 @@ int main(void)
     test_gpu();
     test_metal();
     test_gpu_rans();
+    test_gpn_dct_roundtrip();
+    test_gpn_dct_blas();
+    test_gpn_dct_metal_vs_cpu();
+    test_gpu_native_profile();
+    test_entropy_backends();
     printf("=== %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

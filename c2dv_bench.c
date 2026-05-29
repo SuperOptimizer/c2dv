@@ -32,6 +32,7 @@ int main(int argc, char **argv)
 {
     uint32_t w = 1920, h = 1080;
     int frames = (argc > 1) ? atoi(argv[1]) : 30;
+    if (argc > 3) { w = (uint32_t)atoi(argv[2]); h = (uint32_t)atoi(argv[3]); }
 
     printf("c2dv bench: %ux%u, %d frames\n", w, h, frames);
     printf("accel: Vulkan=%d Metal=%d\n",
@@ -40,11 +41,28 @@ int main(int argc, char **argv)
     uint8_t *src = malloc((size_t)w * h * 4);
     uint8_t *dst = malloc((size_t)w * h * 4);
 
+    /* C2DV_PROFILE=gpu-native selects the matmul-DCT profile; C2DV_BLOCK=8/16/32
+     * picks the block size. Default = MAIN (the reference wavelet codec). */
+    const char *pe = getenv("C2DV_PROFILE");
+    bool gpu_native = pe && (strcmp(pe, "gpu-native") == 0 || strcmp(pe, "gpn") == 0);
+    const char *be = getenv("C2DV_BLOCK");
+    uint8_t blog = 4;
+    if (be) { int b = atoi(be); blog = (b == 8) ? 3 : (b == 32) ? 5 : 4; }
+    const char *ee = getenv("C2DV_ENTROPY");
+    uint8_t ent = C2DV_ENTROPY_RANS;
+    if (ee) { if (!strcmp(ee,"bypass")) ent = C2DV_ENTROPY_BYPASS;
+              else if (!strcmp(ee,"rice")) ent = C2DV_ENTROPY_RICE; }
     c2dv_encoder_config ec = {
         .width = w, .height = h, .input_fmt = C2DV_FMT_RGBA8,
-        .profile = C2DV_PROFILE_MAIN, .flags = C2DV_FLAG_COLOR_YCOCG,
+        .profile = gpu_native ? C2DV_PROFILE_GPU_NATIVE : C2DV_PROFILE_MAIN,
+        .flags = C2DV_FLAG_COLOR_YCOCG,
         .quality = 70.0f, .framerate_num = 60, .framerate_den = 1, .bit_depth = 8,
+        .dct_block_log2 = gpu_native ? blog : 0,
+        .entropy_backend = gpu_native ? ent : 0,
     };
+    printf("profile: %s%s entropy=%s\n", gpu_native ? "GPU-NATIVE block=" : "MAIN (reference)",
+           gpu_native ? (blog == 3 ? "8" : blog == 5 ? "32" : "16") : "",
+           gpu_native ? (ent==1?"bypass":ent==2?"rice":"rans") : "rans");
     c2dv_encoder *enc = c2dv_encoder_new(&ec);
     c2dv_decoder_config dc = { .output_fmt = C2DV_FMT_RGBA8, .bit_depth = 8 };
     c2dv_decoder *dec = c2dv_decoder_new(&dc);
@@ -60,10 +78,15 @@ int main(int argc, char **argv)
     size_t total_bytes = 0;
     double mpix = (double)w * h / 1e6;
 
+    /* C2DV_ALL_INTRA=1 forces every frame to IDR (scene_cut) so the GPU-native
+     * INTRA decode path is measured in steady state (warm pipeline), not just on
+     * frame 0. */
+    bool all_intra = getenv("C2DV_ALL_INTRA") != NULL;
+    c2dv_frame_sideinfo si = { .scene_cut = true };
     for (int f = 0; f < frames; f++) {
         gen(src, w, h, f + 1);
         double t0 = now_ms();
-        size_t n = c2dv_encoder_encode(enc, src, NULL, bs, cap);
+        size_t n = c2dv_encoder_encode(enc, src, all_intra ? &si : NULL, bs, cap);
         double t1 = now_ms();
         c2dv_decoder_decode(dec, bs, n, dst);
         double t2 = now_ms();

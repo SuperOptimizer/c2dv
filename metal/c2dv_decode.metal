@@ -217,6 +217,210 @@ kernel void dct8_inverse(device float *data [[buffer(0)]],
             data[base + uint((by+y)*TILE_N + (bx+x))] = out_[y*DCT_N + x];
 }
 
+/* ---- GPU-native configurable matmul-DCT (8/16/32) ------------------------ *
+ * One thread per NxN block, one threadgroup per tile. N in the push constant.
+ * Mirrors gpn_dct_{fwd,inv}_block in c2dv.c so output matches the CPU within
+ * float tolerance. Basis is computed inline (cheap; cached by the compiler).  */
+struct GpnPush { uint n_tiles; uint blkN; };
+
+static inline float gbasis(int k, int n, int N) {
+    float ck = (k == 0) ? sqrt(1.0 / float(N)) : sqrt(2.0 / float(N));
+    return ck * cos(3.14159265358979 * float(2*n + 1) * float(k) / float(2 * N));
+}
+
+/* Scatter+dequantize layered GPU-native coefficients into a spatial plane,
+ * mirroring gpn_dequantize_to_spatial in c2dv.c. One threadgroup per tile, one
+ * thread per coefficient position within a block-grid. The layered input for
+ * each tile is laid out coarse->fine by frequency band; we recompute each
+ * coefficient's (layer, in-layer index) the same way the CPU does. */
+struct GpnDeqPush { uint n_tiles; uint blkN; uint apply_layers; float qstep; };
+
+constant int GPN_N_LODS = 6;   /* must match C2DV_N_LODS */
+
+static inline float gpn_qstep_at(float q, int cx, int cy) {
+    if (cx == 0 && cy == 0) return q * 0.5;
+    int freq = cx + cy;
+    return q * (1.0 + 0.18 * float(freq));
+}
+static inline uint gpn_layer_of(int cx, int cy, int N) {
+    if (cx == 0 && cy == 0) return 0u;
+    int freq = cx + cy, maxf = 2 * (N - 1);
+    uint l = 1u + uint((freq - 1) * (GPN_N_LODS - 1) / maxf);
+    return (l >= uint(GPN_N_LODS)) ? uint(GPN_N_LODS - 1) : l;
+}
+static inline float gpn_dequant_one(int q, float step) {
+    if (q == 0) return 0.0;
+    float s = (q < 0) ? -1.0 : 1.0;
+    return s * (float(abs(q)) + 0.375) * step;
+}
+
+kernel void gpn_scatter_dequant(device const int *coef  [[buffer(0)]],
+                                device float      *out   [[buffer(1)]],
+                                constant GpnDeqPush &pc   [[buffer(2)]],
+                                uint tile [[threadgroup_position_in_grid]],
+                                uint lid  [[thread_position_in_threadgroup]],
+                                uint tgsz [[threads_per_threadgroup]])
+{
+    if (tile >= pc.n_tiles) return;
+    int N = int(pc.blkN);
+    int bpr = TILE_N / N;          /* blocks per row */
+    int nblk = bpr * bpr;
+    int NN = N * N;
+
+    /* Precompute ONCE per threadgroup (in threadgroup memory) the per-in-block-
+     * position mapping: layer, count of earlier same-layer positions, and the
+     * per-block count for that layer. This replaces the old O(N^2)-per-element
+     * scan (which made this kernel ~50ms/frame) with O(1) lookups. */
+    threadgroup uchar tg_layer[1024];
+    threadgroup ushort tg_earlier[1024];   /* earlier same-layer coefs in block */
+    threadgroup ushort tg_perblk[GPN_N_LODS];
+    threadgroup int    tg_lbase[GPN_N_LODS];
+    if (lid == 0u) {
+        int cnt[GPN_N_LODS]; for (int l=0;l<GPN_N_LODS;l++) cnt[l]=0;
+        for (int inblk = 0; inblk < NN; inblk++) {
+            int cy = inblk / N, cx = inblk % N;
+            uint l = gpn_layer_of(cx, cy, N);
+            tg_layer[inblk] = (uchar)l;
+            tg_earlier[inblk] = (ushort)cnt[l];
+            cnt[l]++;
+        }
+        for (int l=0;l<GPN_N_LODS;l++) tg_perblk[l] = (ushort)cnt[l];
+        int acc = 0;
+        for (int l=0;l<GPN_N_LODS;l++) { tg_lbase[l] = acc; acc += cnt[l] * nblk; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint tilecoef = tile * uint(TILE_PIX);
+    for (uint e = lid; e < uint(TILE_PIX); e += tgsz) {
+        int blk = int(e) / NN;
+        int inblk = int(e) % NN;
+        int cy = inblk / N, cx = inblk % N;
+        uint l = tg_layer[inblk];
+        int in_layer_idx = blk * (int)tg_perblk[l] + (int)tg_earlier[inblk];
+        int q = (l < pc.apply_layers) ? coef[tilecoef + uint(tg_lbase[l] + in_layer_idx)] : 0;
+        int bx = (blk % bpr) * N, by = (blk / bpr) * N;
+        int px = bx + cx, py = by + cy;
+        float v = (l < pc.apply_layers) ? gpn_dequant_one(q, gpn_qstep_at(pc.qstep, cx, cy)) : 0.0;
+        out[tilecoef + uint(py * TILE_N + px)] = v;
+    }
+}
+
+/* Cooperative inverse matmul-DCT: one THREADGROUP per NxN block, one thread per
+ * coefficient. Block data + the Dᵀ·C intermediate + the basis live in
+ * threadgroup memory — no thread-private float[1024], so occupancy is high and
+ * there is no register spill (the Phase-0 ceiling probe showed ~27% faster than
+ * the private-array version). Grid.x = total blocks across all tiles. */
+kernel void gpn_dct_inverse_tg(device float *data  [[buffer(0)]],
+                               constant GpnPush &pc [[buffer(1)]],
+                               constant uint &blocks_per_tile [[buffer(2)]],
+                               uint gblk [[threadgroup_position_in_grid]],
+                               uint lid  [[thread_position_in_threadgroup]])
+{
+    int N = int(pc.blkN);
+    int NN = N * N;
+    uint bpt = blocks_per_tile;
+    uint tile = gblk / bpt, blk = gblk % bpt;
+    if (tile >= pc.n_tiles) return;
+    int bpr = TILE_N / N;
+    uint base = tile * uint(TILE_PIX);
+    int bx = int(blk % uint(bpr)) * N;
+    int by = int(blk / uint(bpr)) * N;
+
+    threadgroup float D[1024];   /* N*N basis (cached)            */
+    threadgroup float C[1024];   /* block coefficients            */
+    threadgroup float T[1024];   /* Dᵀ·C intermediate             */
+    /* one thread per coefficient: load its basis entry + block coefficient */
+    if ((int)lid < NN) {
+        int k = (int)lid / N, n = (int)lid % N;
+        D[lid] = gbasis(k, n, N);
+        C[lid] = data[base + uint((by + k) * TILE_N + (bx + n))];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((int)lid < NN) {
+        int u = (int)lid % N, y = (int)lid / N;   /* T[y][u] = sum_v C[v][u] D[v][y] */
+        float acc = 0.0;
+        for (int v = 0; v < N; v++) acc += C[v*N+u] * D[v*N+y];
+        T[y*N+u] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((int)lid < NN) {
+        int x = (int)lid % N, y = (int)lid / N;   /* out[y][x] = sum_u T[y][u] D[u][x] */
+        float acc = 0.0;
+        for (int u = 0; u < N; u++) acc += T[y*N+u] * D[u*N+x];
+        data[base + uint((by+y)*TILE_N + (bx+x))] = acc;
+    }
+}
+
+kernel void gpn_dct_inverse(device float *data [[buffer(0)]],
+                            constant GpnPush &pc [[buffer(1)]],
+                            uint tile [[threadgroup_position_in_grid]],
+                            uint blk  [[thread_position_in_threadgroup]])
+{
+    int N = int(pc.blkN);
+    int bpr = TILE_N / N;
+    uint nblk = uint(bpr * bpr);
+    if (tile >= pc.n_tiles || blk >= nblk) return;
+    uint base = tile * uint(TILE_PIX);
+    int bx = int(blk % uint(bpr)) * N;
+    int by = int(blk / uint(bpr)) * N;
+    float in_[1024], t[1024], out_[1024];
+    for (int y = 0; y < N; y++)
+        for (int x = 0; x < N; x++)
+            in_[y*N+x] = data[base + uint((by+y)*TILE_N + (bx+x))];
+    /* t = Dᵀ·C (columns) */
+    for (int u = 0; u < N; u++)
+        for (int y = 0; y < N; y++) {
+            float acc = 0.0;
+            for (int v = 0; v < N; v++) acc += in_[v*N+u] * gbasis(v, y, N);
+            t[y*N+u] = acc;
+        }
+    /* out = t·D (rows) */
+    for (int y = 0; y < N; y++)
+        for (int x = 0; x < N; x++) {
+            float acc = 0.0;
+            for (int u = 0; u < N; u++) acc += t[y*N+u] * gbasis(u, x, N);
+            out_[y*N+x] = acc;
+        }
+    for (int y = 0; y < N; y++)
+        for (int x = 0; x < N; x++)
+            data[base + uint((by+y)*TILE_N + (bx+x))] = out_[y*N + x];
+}
+
+kernel void gpn_dct_forward(device float *data [[buffer(0)]],
+                            constant GpnPush &pc [[buffer(1)]],
+                            uint tile [[threadgroup_position_in_grid]],
+                            uint blk  [[thread_position_in_threadgroup]])
+{
+    int N = int(pc.blkN);
+    int bpr = TILE_N / N;
+    uint nblk = uint(bpr * bpr);
+    if (tile >= pc.n_tiles || blk >= nblk) return;
+    uint base = tile * uint(TILE_PIX);
+    int bx = int(blk % uint(bpr)) * N;
+    int by = int(blk / uint(bpr)) * N;
+    float in_[1024], t[1024], out_[1024];
+    for (int y = 0; y < N; y++)
+        for (int x = 0; x < N; x++)
+            in_[y*N+x] = data[base + uint((by+y)*TILE_N + (bx+x))];
+    /* t[y][u] = sum_x in[y][x] D[u][x]  (rows) */
+    for (int y = 0; y < N; y++)
+        for (int u = 0; u < N; u++) {
+            float acc = 0.0;
+            for (int x = 0; x < N; x++) acc += in_[y*N+x] * gbasis(u, x, N);
+            t[y*N+u] = acc;
+        }
+    /* out[v][u] = sum_y t[y][u] D[v][y]  (cols) */
+    for (int u = 0; u < N; u++)
+        for (int v = 0; v < N; v++) {
+            float acc = 0.0;
+            for (int y = 0; y < N; y++) acc += t[y*N+u] * gbasis(v, y, N);
+            out_[v*N+u] = acc;
+        }
+    for (int y = 0; y < N; y++)
+        for (int x = 0; x < N; x++)
+            data[base + uint((by+y)*TILE_N + (bx+x))] = out_[y*N + x];
+}
+
 /* ---- motion compensation -------------------------------------------------- */
 struct McPush { uint n_tiles; uint pw; uint ph; };
 
@@ -266,7 +470,12 @@ static inline uint zig(int v)   { return (uint(v) << 1) ^ uint(v >> 31); }
 
 struct RansPush { uint n_layers; };
 
-/* ---- decode: one thread per layer ---- */
+/* ---- decode: one thread per layer, MANY threads per threadgroup ----
+ * rANS decode is serial within a stream (state recurrence + a shared byte
+ * cursor across the 4 interleaved lanes), so each layer is one thread. The win
+ * is OCCUPANCY: pack 256 layers per threadgroup so the GPU runs thousands of
+ * independent layer-decodes concurrently. Symbol lookup uses a small linear
+ * scan over the (sparse, <=65) alphabet — cheap relative to the renorm I/O. */
 kernel void rans_decode(device const uint *bytes4  [[buffer(0)]],
                         device const uint *desc    [[buffer(1)]], /* {off,n} */
                         device const uint *coef_off [[buffer(2)]],
@@ -289,7 +498,7 @@ kernel void rans_decode(device const uint *bytes4  [[buffer(0)]],
     for(uint l=0;l<RANS_NS;l++){ uint x=0u; x|=rd_b(bytes4,rp)<<24u;rp++; x|=rd_b(bytes4,rp)<<16u;rp++; x|=rd_b(bytes4,rp)<<8u;rp++; x|=rd_b(bytes4,rp);rp++; st[l]=x; }
     for(uint i=0;i<n;i++){
         uint lane=i&3u; uint x=st[lane]; uint slot=x&RANS_MASKv;
-        uint sym=0u, cc=0u; /* find symbol by cum (linear; ALPHA=65) */
+        uint sym=0u;
         for(uint s=0;s<ALPHA;s++){ if(freq[s]==0u)continue; if(slot>=cum[s] && slot<cum[s]+freq[s]){sym=s;break;} }
         uint f=freq[sym], cu=cum[sym];
         x = f*(x>>RANS_PROB) + slot - cu;

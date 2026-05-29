@@ -15,6 +15,8 @@ void c2dv_gpu_dwt_forward(c2dv_gpu *g, float *t, uint32_t n, c2dv_gpu_wavelet w)
 void c2dv_gpu_dwt_inverse(c2dv_gpu *g, float *t, uint32_t n, c2dv_gpu_wavelet w, uint32_t a) { (void)g;(void)t;(void)n;(void)w;(void)a; }
 void c2dv_gpu_dct_forward(c2dv_gpu *g, float *t, uint32_t n) { (void)g;(void)t;(void)n; }
 void c2dv_gpu_dct_inverse(c2dv_gpu *g, float *t, uint32_t n) { (void)g;(void)t;(void)n; }
+void c2dv_gpu_gpn_dct_inverse(c2dv_gpu *g, float *t, uint32_t n, uint32_t b) { (void)g;(void)t;(void)n;(void)b; }
+void c2dv_gpu_gpn_scatter(c2dv_gpu *g, const int32_t *c, float *t, uint32_t n, uint32_t b, uint32_t a, float q) { (void)g;(void)c;(void)t;(void)n;(void)b;(void)a;(void)q; }
 void c2dv_gpu_quantize(c2dv_gpu *g, const float *t, int32_t *c, uint32_t n, uint32_t l, float q) { (void)g;(void)t;(void)c;(void)n;(void)l;(void)q; }
 void c2dv_gpu_dequantize(c2dv_gpu *g, const int32_t *c, float *t, uint32_t n, uint32_t l, float q) { (void)g;(void)c;(void)t;(void)n;(void)l;(void)q; }
 void c2dv_gpu_motion_comp(c2dv_gpu *g, const float *r, uint32_t pw, uint32_t ph, const int32_t *m, uint32_t n, float *p) { (void)g;(void)r;(void)pw;(void)ph;(void)m;(void)n;(void)p; }
@@ -50,7 +52,8 @@ typedef struct gpu_pipeline {
 enum {
     PIPE_DWT97_FWD, PIPE_DWT97_INV, PIPE_DWT53_FWD, PIPE_DWT53_INV,
     PIPE_DCT8, PIPE_QUANT, PIPE_MC,
-    PIPE_RANS_DEC, PIPE_RANS_ENC_P1, PIPE_RANS_ENC_P2, PIPE_COUNT
+    PIPE_RANS_DEC, PIPE_RANS_ENC_P1, PIPE_RANS_ENC_P2,
+    PIPE_GPN_DCT_INV, PIPE_GPN_SCATTER, PIPE_COUNT
 };
 
 struct c2dv_gpu {
@@ -277,6 +280,9 @@ c2dv_gpu *c2dv_gpu_new(void)
     make_pipeline(g, &g->pipes[PIPE_RANS_DEC],    spv_rans_decode,    sizeof(spv_rans_decode),    4, 4);
     make_pipeline(g, &g->pipes[PIPE_RANS_ENC_P1], spv_rans_encode_p1, sizeof(spv_rans_encode_p1), 4, 4);
     make_pipeline(g, &g->pipes[PIPE_RANS_ENC_P2], spv_rans_encode_p2, sizeof(spv_rans_encode_p2), 6, 4);
+    /* GPU-native (correctness-ready for discrete GPUs; not perf-tested on Mac). */
+    make_pipeline(g, &g->pipes[PIPE_GPN_DCT_INV], spv_gpn_dct_inv, sizeof(spv_gpn_dct_inv), 1, 12);
+    make_pipeline(g, &g->pipes[PIPE_GPN_SCATTER], spv_gpn_scatter, sizeof(spv_gpn_scatter), 2, 16);
     return g;
 }
 
@@ -398,6 +404,34 @@ void c2dv_gpu_dct_inverse(c2dv_gpu *g, float *tiles, uint32_t n_tiles)
 {
     push_dct pc = { n_tiles, 1 };
     run_inplace(g, PIPE_DCT8, tiles, n_tiles, &pc, sizeof(pc), n_tiles);
+}
+
+/* GPU-native configurable matmul-DCT inverse (8/16/32). Correctness-ready for
+ * discrete GPUs; mirrors the Metal gpn_dct_inverse_tg path. */
+typedef struct { uint32_t n_tiles, blkN, blocks_per_tile; } push_gpn_inv;
+typedef struct { uint32_t n_tiles, blkN, apply_layers; float qstep; } push_gpn_scatter;
+
+void c2dv_gpu_gpn_dct_inverse(c2dv_gpu *g, float *tiles, uint32_t n_tiles, uint32_t blkN)
+{
+    uint32_t bpr = 128u / blkN, bpt = bpr * bpr;
+    push_gpn_inv pc = { n_tiles, blkN, bpt };
+    run_inplace(g, PIPE_GPN_DCT_INV, tiles, n_tiles, &pc, sizeof(pc), n_tiles * bpt);
+}
+
+/* Scatter+dequant: layered int32 coef -> spatial float tiles. */
+void c2dv_gpu_gpn_scatter(c2dv_gpu *g, const int32_t *coef, float *tiles,
+                          uint32_t n_tiles, uint32_t blkN, uint32_t apply_layers,
+                          float qstep)
+{
+    VkDeviceSize sz = (VkDeviceSize)n_tiles * TILE_FLOATS * sizeof(float);
+    gpu_buffer cb = make_buffer(g, sz);   /* int coef (same width as float) */
+    gpu_buffer tb = make_buffer(g, sz);   /* float tiles out */
+    memcpy(cb.mapped, coef, (size_t)sz);
+    gpu_buffer bufs[2] = { cb, tb };
+    push_gpn_scatter pc = { n_tiles, blkN, apply_layers, qstep };
+    dispatch(g, &g->pipes[PIPE_GPN_SCATTER], bufs, 2, &pc, sizeof(pc), n_tiles);
+    memcpy(tiles, tb.mapped, (size_t)sz);
+    free_buffer(g, &cb); free_buffer(g, &tb);
 }
 
 void c2dv_gpu_quantize(c2dv_gpu *g, const float *tiles, int32_t *coef,

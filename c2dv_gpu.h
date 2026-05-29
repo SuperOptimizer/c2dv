@@ -40,6 +40,13 @@ void c2dv_gpu_dwt_inverse (c2dv_gpu *g, float *tiles, uint32_t n_tiles, c2dv_gpu
 void c2dv_gpu_dct_forward (c2dv_gpu *g, float *tiles, uint32_t n_tiles);
 void c2dv_gpu_dct_inverse (c2dv_gpu *g, float *tiles, uint32_t n_tiles);
 
+/* GPU-native configurable matmul-DCT inverse + scatter+dequant (correctness-
+ * ready for discrete NVIDIA/AMD; mirrors the Metal gpn path). blkN in {8,16,32}. */
+void c2dv_gpu_gpn_dct_inverse(c2dv_gpu *g, float *tiles, uint32_t n_tiles, uint32_t blkN);
+void c2dv_gpu_gpn_scatter(c2dv_gpu *g, const int32_t *coef, float *tiles,
+                          uint32_t n_tiles, uint32_t blkN, uint32_t apply_layers,
+                          float qstep);
+
 /* Dead-zone quant/dequant. layout 0 = wavelet subband, 1 = DCT block. */
 void c2dv_gpu_quantize  (c2dv_gpu *g, const float *tiles, int32_t *coef,
                          uint32_t n_tiles, uint32_t layout_id, float qstep);
