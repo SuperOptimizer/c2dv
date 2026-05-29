@@ -78,6 +78,33 @@ static double psnr(const uint8_t *a, const uint8_t *b, uint32_t w, uint32_t h){
     mse/=(n*3.0); return mse<=0?99.0:10.0*log10(255.0*255.0/mse);
 }
 
+/* Mean SSIM on luma over 8x8 windows (the standard perceptual quality metric;
+ * PSNR can't see perceptual differences that SSIM captures). Returns 0..1. */
+static double ssim_luma(const uint8_t *a, const uint8_t *b, uint32_t w, uint32_t h){
+    const double C1=6.5025, C2=58.5225; /* (0.01*255)^2, (0.03*255)^2 */
+    double total=0; long nwin=0;
+    for(uint32_t by=0; by+8<=h; by+=8) for(uint32_t bx=0; bx+8<=w; bx+=8){
+        double ma=0,mb=0,va=0,vb=0,cov=0;
+        for(int y=0;y<8;y++)for(int x=0;x<8;x++){
+            uint32_t i=((by+y)*w+(bx+x))*4;
+            double la=0.299*a[i]+0.587*a[i+1]+0.114*a[i+2];
+            double lb=0.299*b[i]+0.587*b[i+1]+0.114*b[i+2];
+            ma+=la; mb+=lb;
+        }
+        ma/=64; mb/=64;
+        for(int y=0;y<8;y++)for(int x=0;x<8;x++){
+            uint32_t i=((by+y)*w+(bx+x))*4;
+            double la=0.299*a[i]+0.587*a[i+1]+0.114*a[i+2];
+            double lb=0.299*b[i]+0.587*b[i+1]+0.114*b[i+2];
+            va+=(la-ma)*(la-ma); vb+=(lb-mb)*(lb-mb); cov+=(la-ma)*(lb-mb);
+        }
+        va/=63; vb/=63; cov/=63;
+        double s=((2*ma*mb+C1)*(2*cov+C2))/((ma*ma+mb*mb+C1)*(va+vb+C2));
+        total+=s; nwin++;
+    }
+    return nwin?total/nwin:1.0;
+}
+
 static void run(const char *label, c2dv_profile prof, uint8_t blk, uint8_t ent,
                 const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h){
     printf("%-22s | %5s | %s\n", label, "bpp", " PSNR");
@@ -115,18 +142,19 @@ int main(void){
             .profile=C2DV_PROFILE_MAIN, .flags=C2DV_FLAG_COLOR_YCOCG,
             .target_bitrate_bps=mbps*1000000ull, .framerate_num=60,.framerate_den=1,.bit_depth=8 };
         c2dv_encoder *enc=c2dv_encoder_new(&ec);
-        c2dv_decoder_config dc={.output_fmt=C2DV_FMT_RGBA8,.bit_depth=8};
+        c2dv_decoder_config dc={.output_fmt=C2DV_FMT_RGBA8,.bit_depth=8,
+            .enable_dering = getenv("C2DV_DERING")!=NULL };
         c2dv_decoder *dec=c2dv_decoder_new(&dc);
         size_t cap=c2dv_encoder_max_size(enc); uint8_t*bs=malloc(cap);
         /* encode MOVING frames so RC sees real INTER cost; measure avg over settled frames */
         uint8_t *fr_buf=malloc((size_t)w*h*4);
-        double p=0,ach=0; size_t tot=0; int meas=0;
+        double p=0,ss=0,ach=0; size_t tot=0; int meas=0;
         for(int f=0;f<12;f++){ gen_game_t(fr_buf,w,h,f);
             size_t n=c2dv_encoder_encode(enc,fr_buf,NULL,bs,cap); c2dv_decoder_decode(dec,bs,n,dst);
-            if(f>=6){ tot+=n; p+=psnr(fr_buf,dst,w,h); meas++; } }
-        ach=(double)tot/meas*8*60/1e6; p/=meas;
+            if(f>=6){ tot+=n; p+=psnr(fr_buf,dst,w,h); ss+=ssim_luma(fr_buf,dst,w,h); meas++; } }
+        ach=(double)tot/meas*8*60/1e6; p/=meas; ss/=meas;
         free(fr_buf);
-        printf("  target=%llu Mbps -> achieved %.1f Mbps, PSNR %.2f dB\n",(unsigned long long)mbps,ach,p);
+        printf("  target=%llu Mbps -> achieved %.1f Mbps, PSNR %.2f dB, SSIM %.4f\n",(unsigned long long)mbps,ach,p,ss);
         free(bs); c2dv_encoder_free(enc); c2dv_decoder_free(dec);
     }
     printf("\n");

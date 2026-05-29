@@ -2357,11 +2357,11 @@ static void refbuf_free(c2dv_refbuf *rb)
 
 /* Motion-compensated prediction of a tile from reference plane `ref` at integer
  * offset (dx,dy). Edge-clamped. */
-/* Motion compensation. dx/dy are in HALF-PEL units: the integer part is the
- * pixel offset, the low bit selects a half-pixel phase interpolated bilinearly
- * from the reference. Half-pel MC roughly halves the INTER residual energy of
- * sub-pixel motion (a standard ~0.5-1.5 dB / bitrate win). Integer MVs (low bits
- * 0) take the fast memcpy path; the same routine serves encoder and decoder. */
+/* Motion compensation. dx/dy are in QUARTER-PEL units: the integer part is the
+ * pixel offset, the low 2 bits select a sub-pixel phase (0,1/4,1/2,3/4)
+ * interpolated bilinearly from the reference. Sub-pixel MC sharply cuts the
+ * INTER residual energy of fractional motion (the standard multi-dB win).
+ * Integer MVs (low bits 0) take the fast memcpy path; same routine encode+decode. */
 static inline float mc_sample(const float *ref, uint32_t pw, uint32_t ph,
                               int sx, int sy)
 {
@@ -2373,12 +2373,12 @@ static inline float mc_sample(const float *ref, uint32_t pw, uint32_t ph,
 static void mc_predict(const float *ref, uint32_t pw, uint32_t ph,
                        uint32_t tx, uint32_t ty, int dx, int dy, float *pred)
 {
-    int ix = dx >> 1, iy = dy >> 1;          /* integer-pel part (floor) */
-    int fx = dx & 1, fy = dy & 1;            /* half-pel phase 0/1 */
+    int ix = dx >> 2, iy = dy >> 2;          /* integer-pel part (floor) */
+    int px = dx & 3, py = dy & 3;            /* quarter-pel phase 0..3 */
     int ox = (int)(tx * TILE_N) + ix;
     int oy = (int)(ty * TILE_N) + iy;
 
-    if (!fx && !fy) {
+    if (!px && !py) {
         /* Integer-pel: fast path (vectorizable memcpy when fully in-bounds). */
         if (ox >= 0 && oy >= 0 && ox + TILE_N <= (int)pw && oy + TILE_N <= (int)ph) {
             for (int y = 0; y < TILE_N; y++)
@@ -2392,31 +2392,33 @@ static void mc_predict(const float *ref, uint32_t pw, uint32_t ph,
         return;
     }
 
-    /* Half-pel: bilinear blend of the 1/2/4 taps selected by (fx,fy). In-bounds
-     * fast path avoids per-sample clamp. */
+    /* Sub-pel: separable bilinear. Horizontal weights (4-px,px)/4, vertical
+     * (4-py,py)/4; right/down tap offset is 1 px when the phase is nonzero. */
+    float wxr = px * 0.25f, wxl = 1.0f - wxr;
+    float wyd = py * 0.25f, wyl = 1.0f - wyd;
+    int sx1 = px ? 1 : 0, sy1 = py ? 1 : 0;
     bool inb = ox >= 0 && oy >= 0 && ox + TILE_N + 1 <= (int)pw
                                   && oy + TILE_N + 1 <= (int)ph;
     if (inb) {
         for (int y = 0; y < TILE_N; y++) {
             const float *r0 = ref + (size_t)(oy + y) * pw + ox;
-            const float *r1 = r0 + (fy ? pw : 0);
+            const float *r1 = r0 + (sy1 ? pw : 0);
             for (int x = 0; x < TILE_N; x++) {
-                float a = r0[x], b = r0[x + fx];
-                float c = r1[x], d = r1[x + fx];
-                pred[y * TILE_N + x] = 0.25f * ((a + b) + (c + d));
-                /* when fx=0: b==a, when fy=0: c==a,d==b => degenerates correctly:
-                 * fx=0,fy=1 -> 0.25*(2a+2c)=0.5(a+c); fx=1,fy=0 -> 0.5(a+b). */
+                float top = wxl * r0[x] + wxr * r0[x + sx1];
+                float bot = wxl * r1[x] + wxr * r1[x + sx1];
+                pred[y * TILE_N + x] = wyl * top + wyd * bot;
             }
         }
         return;
     }
     for (int y = 0; y < TILE_N; y++)
         for (int x = 0; x < TILE_N; x++) {
-            float a = mc_sample(ref, pw, ph, ox + x,      oy + y);
-            float b = mc_sample(ref, pw, ph, ox + x + fx, oy + y);
-            float c = mc_sample(ref, pw, ph, ox + x,      oy + y + fy);
-            float d = mc_sample(ref, pw, ph, ox + x + fx, oy + y + fy);
-            pred[y * TILE_N + x] = 0.25f * ((a + b) + (c + d));
+            float a = mc_sample(ref, pw, ph, ox + x,       oy + y);
+            float b = mc_sample(ref, pw, ph, ox + x + sx1, oy + y);
+            float c = mc_sample(ref, pw, ph, ox + x,       oy + y + sy1);
+            float d = mc_sample(ref, pw, ph, ox + x + sx1, oy + y + sy1);
+            float top = wxl * a + wxr * b, bot = wxl * c + wxr * d;
+            pred[y * TILE_N + x] = wyl * top + wyd * bot;
         }
 }
 
@@ -2479,34 +2481,32 @@ static inline float mc_sad_at(const float *cur_tile, const float *ref, uint32_t 
     return mc_sad_step(cur_tile, ref, pw, ph, tx, ty, dx, dy, limit, 1);
 }
 
-/* SAD against a half-pel motion-compensated prediction (hdx/hdy in half-pel
- * units). Builds the bilinear prediction then sums |cur - pred|. Used only for
- * the 8-neighbour half-pel refinement (small, after integer search). */
-static float mc_sad_halfpel(const float *cur_tile, const float *ref, uint32_t pw,
-                            uint32_t ph, uint32_t tx, uint32_t ty, int hdx, int hdy)
+/* Full SAD against a sub-pel motion-compensated prediction (qdx/qdy in
+ * quarter-pel units). Used for the sub-pel refinement after integer search. */
+static float mc_sad_subpel(const float *cur_tile, const float *ref, uint32_t pw,
+                           uint32_t ph, uint32_t tx, uint32_t ty, int qdx, int qdy)
 {
     static _Thread_local float pred[TILE_PIX];
-    mc_predict(ref, pw, ph, tx, ty, hdx, hdy, pred);
+    mc_predict(ref, pw, ph, tx, ty, qdx, qdy, pred);
     float s = 0.0f;
     for (int i = 0; i < TILE_PIX; i++) s += fabsf(cur_tile[i] - pred[i]);
     return s;
 }
 
-/* Diamond integer-pel search + half-pel refinement on the luma plane around a
- * seed MV. seed_dx/dy and best_dx/dy are in HALF-PEL units; range is in pixels.
- * Returns best half-pel MV and the (integer-grid) best SAD. */
+/* Diamond integer-pel search + half-pel + quarter-pel refinement on the luma
+ * plane around a seed MV. seed_dx/dy and best_dx/dy are in QUARTER-PEL units;
+ * range is in pixels. Returns the best quarter-pel MV and its full SAD. */
 static void mc_search(const float *cur_tile, const float *ref, uint32_t pw,
                       uint32_t ph, uint32_t tx, uint32_t ty,
                       int seed_dx, int seed_dy, int range,
                       int *best_dx, int *best_dy, float *best_sad)
 {
-    /* Integer-pel diamond first (work in pixel units = half-pel >> 1). */
-    int bdx = seed_dx >> 1, bdy = seed_dy >> 1;
+    /* Integer-pel diamond first (pixel units = quarter-pel >> 2). */
+    int bdx = seed_dx >> 2, bdy = seed_dy >> 2;
     float bsad = mc_sad_at(cur_tile, ref, pw, ph, tx, ty, bdx, bdy, 1e30f);
 
     if (bsad < (float)TILE_PIX * 0.75f) {
-        /* Already near-perfect — accept at integer pel (no refine needed). */
-        *best_dx = bdx * 2; *best_dy = bdy * 2; *best_sad = bsad;
+        *best_dx = bdx * 4; *best_dy = bdy * 4; *best_sad = bsad;
         return;
     }
 
@@ -2526,19 +2526,23 @@ static void mc_search(const float *cur_tile, const float *ref, uint32_t pw,
         if (bdx == cx && bdy == cy) step /= 2;
     }
 
-    /* Half-pel refinement: test the 8 half-pel neighbours around the integer
-     * winner; keep whichever (incl. the integer point) has the lowest full SAD. */
-    int hdx = bdx * 2, hdy = bdy * 2;
-    float bh = mc_sad_at(cur_tile, ref, pw, ph, tx, ty, bdx, bdy, 1e30f);
-    const int hx[8] = { -1, 1, 0, 0, -1, 1, -1, 1 };
-    const int hy[8] = { 0, 0, -1, 1, -1, -1, 1, 1 };
-    int bestx = hdx, besty = hdy;
-    for (int k = 0; k < 8; k++) {
-        int nx = hdx + hx[k], ny = hdy + hy[k];
-        float sad = mc_sad_halfpel(cur_tile, ref, pw, ph, tx, ty, nx, ny);
-        if (sad < bh) { bh = sad; bestx = nx; besty = ny; }
+    /* Two-stage sub-pel refinement around the integer winner (quarter-pel units).
+     * Stage 1: 8 half-pel neighbours (±2 qpel). Stage 2: 8 quarter-pel neighbours
+     * (±1 qpel) around the stage-1 winner. Each tests the full SAD. */
+    const int nx8[8] = { -1, 1, 0, 0, -1, 1, -1, 1 };
+    const int ny8[8] = {  0, 0,-1, 1, -1,-1,  1, 1 };
+    int cx = bdx * 4, cy = bdy * 4;
+    float bc = mc_sad_at(cur_tile, ref, pw, ph, tx, ty, bdx, bdy, 1e30f);
+    for (int s2 = 2; s2 >= 1; s2--) {        /* half-pel step then quarter-pel */
+        int bx = cx, by = cy; float bb = bc;
+        for (int k = 0; k < 8; k++) {
+            int nx = cx + nx8[k]*s2, ny = cy + ny8[k]*s2;
+            float sad = mc_sad_subpel(cur_tile, ref, pw, ph, tx, ty, nx, ny);
+            if (sad < bb) { bb = sad; bx = nx; by = ny; }
+        }
+        cx = bx; cy = by; bc = bb;
     }
-    *best_dx = bestx; *best_dy = besty; *best_sad = bh;
+    *best_dx = cx; *best_dy = cy; *best_sad = bc;
 }
 
 /* Estimate a whole-frame global motion vector by searching the luma plane on a
@@ -2670,10 +2674,10 @@ static c2dv_tile_mode decide_tile_mode(
     if (sad0 < skip_thresh) return C2DV_MODE_SKIP;
 
     /* INTER: search around engine MV (if given) else global MV. Seeds are
-     * integer-pel from the engine/global estimator; mc_search wants half-pel. */
-    int seed_dx = global_dx * 2, seed_dy = global_dy * 2;
-    if (engine_mv) { seed_dx = engine_mv[0] * 2; seed_dy = engine_mv[1] * 2; }
-    int bdx, bdy; float bsad;  /* returned in half-pel units */
+     * integer-pel from the engine/global estimator; mc_search wants quarter-pel. */
+    int seed_dx = global_dx * 4, seed_dy = global_dy * 4;
+    if (engine_mv) { seed_dx = engine_mv[0] * 4; seed_dy = engine_mv[1] * 4; }
+    int bdx, bdy; float bsad;  /* returned in quarter-pel units */
     mc_search(cur_luma_tile, ref_luma, pw, ph, tx, ty, seed_dx, seed_dy, 24,
               &bdx, &bdy, &bsad);
 
