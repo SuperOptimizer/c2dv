@@ -1,0 +1,374 @@
+/* c2dv_test.c — round-trip, PSNR, mode, LOD, temporal, RC, packet-loss tests. */
+
+#include "c2dv.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+static int g_fail = 0;
+static int g_pass = 0;
+
+#define CHECK(cond, ...)                                                        \
+    do {                                                                        \
+        if (!(cond)) {                                                          \
+            printf("  FAIL: ");                                                 \
+            printf(__VA_ARGS__);                                                \
+            printf("  (%s:%d)\n", __FILE__, __LINE__);                          \
+            g_fail++;                                                           \
+        } else {                                                                \
+            g_pass++;                                                           \
+        }                                                                       \
+    } while (0)
+
+/* ---- synthetic frame generators ----------------------------------------- */
+
+/* A smooth gradient + a few sharp features, RGBA8. */
+static void gen_frame(uint8_t *px, uint32_t w, uint32_t h, int t)
+{
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t i = (y * w + x) * 4;
+            int r = (int)(128 + 100 * sinf((x + t * 3) * 0.05f));
+            int g = (int)(128 + 100 * cosf((y + t * 3) * 0.04f));
+            int b = (int)((x ^ y) & 0xff);
+            /* a sharp moving box */
+            if (x > (uint32_t)(40 + t * 2) % w && x < (uint32_t)(80 + t * 2) % w
+                && y > 30 && y < 70) { r = 255; g = 0; b = 0; }
+            px[i + 0] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
+            px[i + 1] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
+            px[i + 2] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
+            px[i + 3] = 255;
+        }
+}
+
+static double psnr_rgba(const uint8_t *a, const uint8_t *b, uint32_t w, uint32_t h)
+{
+    double mse = 0.0;
+    uint32_t n = w * h;
+    for (uint32_t i = 0; i < n; i++)
+        for (int c = 0; c < 3; c++) {
+            double d = (double)a[i * 4 + c] - b[i * 4 + c];
+            mse += d * d;
+        }
+    mse /= (n * 3.0);
+    if (mse <= 0.0) return 99.0;
+    return 10.0 * log10(255.0 * 255.0 / mse);
+}
+
+/* ---- tests --------------------------------------------------------------- */
+
+static void test_intra_roundtrip(void)
+{
+    printf("test: intra round-trip + PSNR\n");
+    uint32_t w = 256, h = 256;
+    uint8_t *src = malloc((size_t)w * h * 4);
+    uint8_t *dst = malloc((size_t)w * h * 4);
+    gen_frame(src, w, h, 0);
+
+    c2dv_encoder_config ec = {
+        .width = w, .height = h, .input_fmt = C2DV_FMT_RGBA8,
+        .profile = C2DV_PROFILE_MAIN, .flags = C2DV_FLAG_COLOR_YCOCG,
+        .quality = 75.0f, .framerate_num = 60, .framerate_den = 1,
+        .bit_depth = 8,
+    };
+    c2dv_encoder *enc = c2dv_encoder_new(&ec);
+    size_t cap = c2dv_encoder_max_size(enc);
+    uint8_t *bs = malloc(cap);
+    size_t n = c2dv_encoder_encode(enc, src, NULL, bs, cap);
+    CHECK(n > 0, "encode produced bytes");
+    CHECK(c2dv_is_frame(bs, n), "output is a c2dv frame");
+
+    c2dv_frame_info fi;
+    CHECK(c2dv_frame_inspect(bs, n, &fi), "inspect ok");
+    CHECK(fi.width == w && fi.height == h, "inspect dims %ux%u", fi.width, fi.height);
+    CHECK(fi.frame_type == C2DV_FRAME_IDR, "first frame is IDR");
+
+    c2dv_decoder_config dc = { .output_fmt = C2DV_FMT_RGBA8, .bit_depth = 8 };
+    c2dv_decoder *dec = c2dv_decoder_new(&dc);
+    c2dv_decoder_decode(dec, bs, n, dst);
+
+    double p = psnr_rgba(src, dst, w, h);
+    printf("  intra PSNR=%.2f dB, %zu bytes (%.2f bpp)\n", p, n,
+           (double)n * 8 / (w * h));
+    CHECK(p > 30.0, "intra PSNR > 30 dB (got %.2f)", p);
+
+    free(src); free(dst); free(bs);
+    c2dv_encoder_free(enc); c2dv_decoder_free(dec);
+}
+
+static void test_temporal_static(void)
+{
+    printf("test: temporal, static scene -> SKIP/cheap\n");
+    uint32_t w = 256, h = 256;
+    uint8_t *src = malloc((size_t)w * h * 4);
+    uint8_t *dst = malloc((size_t)w * h * 4);
+    gen_frame(src, w, h, 0);
+
+    c2dv_encoder_config ec = {
+        .width = w, .height = h, .input_fmt = C2DV_FMT_RGBA8,
+        .profile = C2DV_PROFILE_MAIN, .flags = C2DV_FLAG_COLOR_YCOCG,
+        .quality = 75.0f, .framerate_num = 60, .framerate_den = 1, .bit_depth = 8,
+    };
+    c2dv_encoder *enc = c2dv_encoder_new(&ec);
+    c2dv_decoder_config dc = { .output_fmt = C2DV_FMT_RGBA8, .bit_depth = 8 };
+    c2dv_decoder *dec = c2dv_decoder_new(&dc);
+    size_t cap = c2dv_encoder_max_size(enc);
+    uint8_t *bs = malloc(cap);
+
+    size_t idr_bytes = 0, static_bytes = 0;
+    for (int f = 0; f < 3; f++) {
+        /* same frame each time (fully static) */
+        size_t n = c2dv_encoder_encode(enc, src, NULL, bs, cap);
+        CHECK(n > 0, "encode frame %d", f);
+        c2dv_decoder_decode(dec, bs, n, dst);
+        double p = psnr_rgba(src, dst, w, h);
+        CHECK(p > 28.0, "frame %d PSNR>28 (%.2f)", f, p);
+        if (f == 0) idr_bytes = n; else static_bytes = n;
+    }
+    printf("  IDR=%zu bytes, static-follow=%zu bytes\n", idr_bytes, static_bytes);
+    CHECK(static_bytes < idr_bytes, "static follow-frame cheaper than IDR");
+
+    free(src); free(dst); free(bs);
+    c2dv_encoder_free(enc); c2dv_decoder_free(dec);
+}
+
+static void test_temporal_motion(void)
+{
+    printf("test: temporal, moving content\n");
+    uint32_t w = 256, h = 256;
+    uint8_t *src = malloc((size_t)w * h * 4);
+    uint8_t *dst = malloc((size_t)w * h * 4);
+
+    c2dv_encoder_config ec = {
+        .width = w, .height = h, .input_fmt = C2DV_FMT_RGBA8,
+        .profile = C2DV_PROFILE_MAIN, .flags = C2DV_FLAG_COLOR_YCOCG,
+        .quality = 70.0f, .framerate_num = 60, .framerate_den = 1, .bit_depth = 8,
+    };
+    c2dv_encoder *enc = c2dv_encoder_new(&ec);
+    c2dv_decoder_config dc = { .output_fmt = C2DV_FMT_RGBA8, .bit_depth = 8 };
+    c2dv_decoder *dec = c2dv_decoder_new(&dc);
+    size_t cap = c2dv_encoder_max_size(enc);
+    uint8_t *bs = malloc(cap);
+
+    double worst = 99.0;
+    for (int f = 0; f < 5; f++) {
+        gen_frame(src, w, h, f);
+        size_t n = c2dv_encoder_encode(enc, src, NULL, bs, cap);
+        CHECK(n > 0, "encode moving frame %d", f);
+        c2dv_decoder_decode(dec, bs, n, dst);
+        double p = psnr_rgba(src, dst, w, h);
+        if (p < worst) worst = p;
+    }
+    printf("  worst PSNR across motion=%.2f dB\n", worst);
+    CHECK(worst > 25.0, "moving-content PSNR stays > 25 dB (got %.2f)", worst);
+
+    free(src); free(dst); free(bs);
+    c2dv_encoder_free(enc); c2dv_decoder_free(dec);
+}
+
+static void test_lod_decode(void)
+{
+    printf("test: LOD prefix decode\n");
+    uint32_t w = 256, h = 256;
+    uint8_t *src = malloc((size_t)w * h * 4);
+    uint8_t *dst = malloc((size_t)w * h * 4);
+    gen_frame(src, w, h, 0);
+
+    c2dv_encoder_config ec = {
+        .width = w, .height = h, .input_fmt = C2DV_FMT_RGBA8,
+        .profile = C2DV_PROFILE_MAIN, .flags = C2DV_FLAG_COLOR_YCOCG,
+        .quality = 80.0f, .framerate_num = 60, .framerate_den = 1, .bit_depth = 8,
+    };
+    c2dv_encoder *enc = c2dv_encoder_new(&ec);
+    size_t cap = c2dv_encoder_max_size(enc);
+    uint8_t *bs = malloc(cap);
+    size_t n = c2dv_encoder_encode(enc, src, NULL, bs, cap);
+
+    for (uint8_t lod = 0; lod <= 3; lod++) {
+        c2dv_decoder_config dc = { .output_fmt = C2DV_FMT_RGBA8, .bit_depth = 8,
+                                   .max_lod = lod };
+        c2dv_decoder *dec = c2dv_decoder_new(&dc);
+        c2dv_decoder_decode(dec, bs, n, dst);
+        double p = psnr_rgba(src, dst, w, h);
+        printf("  LOD %u PSNR=%.2f dB\n", lod, p);
+        CHECK(p > 12.0, "LOD %u produces a sane image (%.2f)", lod, p);
+        c2dv_decoder_free(dec);
+    }
+    free(src); free(dst); free(bs);
+    c2dv_encoder_free(enc);
+}
+
+static void test_rate_control(void)
+{
+    printf("test: rate control tracks target bitrate\n");
+    uint32_t w = 256, h = 256;
+    uint8_t *src = malloc((size_t)w * h * 4);
+
+    uint64_t target = 4000000; /* 4 Mbps */
+    c2dv_encoder_config ec = {
+        .width = w, .height = h, .input_fmt = C2DV_FMT_RGBA8,
+        .profile = C2DV_PROFILE_MAIN, .flags = C2DV_FLAG_COLOR_YCOCG,
+        .target_bitrate_bps = target, .framerate_num = 60, .framerate_den = 1,
+        .bit_depth = 8, .vbv_buffer_ms = 500,
+    };
+    c2dv_encoder *enc = c2dv_encoder_new(&ec);
+    size_t cap = c2dv_encoder_max_size(enc);
+    uint8_t *bs = malloc(cap);
+
+    size_t total = 0;
+    int frames = 30;
+    for (int f = 0; f < frames; f++) {
+        gen_frame(src, w, h, f);
+        size_t n = c2dv_encoder_encode(enc, src, NULL, bs, cap);
+        CHECK(n > 0, "rc encode frame %d", f);
+        total += n;
+    }
+    double achieved_bps = (double)total * 8 * 60 / frames;
+    printf("  target=%.2f Mbps achieved=%.2f Mbps\n", target / 1e6,
+           achieved_bps / 1e6);
+    /* Loose bound: within 2.5x of target (rate control is approximate v1). */
+    CHECK(achieved_bps < target * 2.5, "bitrate within 2.5x of target");
+
+    free(src); free(bs);
+    c2dv_encoder_free(enc);
+}
+
+static void test_packetize(void)
+{
+    printf("test: packetize / reassemble round-trip\n");
+    uint32_t w = 256, h = 256;
+    uint8_t *src = malloc((size_t)w * h * 4);
+    uint8_t *dst = malloc((size_t)w * h * 4);
+    gen_frame(src, w, h, 0);
+
+    c2dv_encoder_config ec = {
+        .width = w, .height = h, .input_fmt = C2DV_FMT_RGBA8,
+        .profile = C2DV_PROFILE_MAIN, .flags = C2DV_FLAG_COLOR_YCOCG,
+        .quality = 75.0f, .framerate_num = 60, .framerate_den = 1, .bit_depth = 8,
+    };
+    c2dv_encoder *enc = c2dv_encoder_new(&ec);
+    size_t cap = c2dv_encoder_max_size(enc);
+    uint8_t *bs = malloc(cap);
+    size_t n = c2dv_encoder_encode(enc, src, NULL, bs, cap);
+
+    size_t mtu = 1200;
+    size_t max_pkts = (n / (mtu - 21)) + 2;
+    c2dv_packet *pkts = malloc(max_pkts * sizeof(c2dv_packet));
+    uint8_t *scratch = malloc(max_pkts * mtu);
+    size_t np = c2dv_packetize(bs, n, mtu, pkts, max_pkts, scratch, max_pkts * mtu);
+    CHECK(np > 0, "packetize produced %zu packets", np);
+
+    uint8_t *reasm = malloc(n + mtu);
+    size_t rlen = 0, nlost = 0;
+    uint32_t lost[64];
+    c2dv_decoder_config dc = { .output_fmt = C2DV_FMT_RGBA8, .bit_depth = 8 };
+    c2dv_decoder *dec = c2dv_decoder_new(&dc);
+    bool ok = c2dv_reassemble(dec, pkts, np, reasm, n + mtu, &rlen, lost, 64, &nlost);
+    CHECK(ok, "reassemble complete frame");
+    CHECK(rlen == n, "reassembled length matches (%zu vs %zu)", rlen, n);
+    CHECK(memcmp(reasm, bs, n) == 0, "reassembled bytes identical");
+
+    /* Decode the reassembled frame. */
+    c2dv_decoder_decode(dec, reasm, rlen, dst);
+    double p = psnr_rgba(src, dst, w, h);
+    CHECK(p > 28.0, "decode reassembled frame (%.2f dB)", p);
+
+    /* Now drop a middle packet -> loss should be signalled, header present. */
+    if (np > 3) {
+        c2dv_packet kept[256];
+        size_t kc = 0;
+        for (size_t i = 0; i < np; i++) if (i != np / 2) kept[kc++] = pkts[i];
+        nlost = 0;
+        bool ok2 = c2dv_reassemble(dec, kept, kc, reasm, n + mtu, &rlen, lost, 64, &nlost);
+        CHECK(nlost > 0 || !ok2, "packet loss is detected");
+        printf("  dropped 1 packet: decodable=%d, lost_signalled=%zu\n", ok2, nlost);
+    }
+
+    free(src); free(dst); free(bs); free(pkts); free(scratch); free(reasm);
+    c2dv_encoder_free(enc); c2dv_decoder_free(dec);
+}
+
+static void test_profiles(void)
+{
+    printf("test: baseline profile round-trip\n");
+    uint32_t w = 256, h = 256;
+    uint8_t *src = malloc((size_t)w * h * 4);
+    uint8_t *dst = malloc((size_t)w * h * 4);
+    gen_frame(src, w, h, 0);
+
+    c2dv_encoder_config ec = {
+        .width = w, .height = h, .input_fmt = C2DV_FMT_RGBA8,
+        .profile = C2DV_PROFILE_BASELINE, .flags = C2DV_FLAG_COLOR_YCOCG,
+        .quality = 80.0f, .framerate_num = 60, .framerate_den = 1, .bit_depth = 8,
+    };
+    c2dv_encoder *enc = c2dv_encoder_new(&ec);
+    size_t cap = c2dv_encoder_max_size(enc);
+    uint8_t *bs = malloc(cap);
+    size_t n = c2dv_encoder_encode(enc, src, NULL, bs, cap);
+    CHECK(n > 0, "baseline encode");
+
+    c2dv_decoder_config dc = { .output_fmt = C2DV_FMT_RGBA8, .bit_depth = 8 };
+    c2dv_decoder *dec = c2dv_decoder_new(&dc);
+    c2dv_decoder_decode(dec, bs, n, dst);
+    double p = psnr_rgba(src, dst, w, h);
+    printf("  baseline (5/3 wavelet) PSNR=%.2f dB\n", p);
+    CHECK(p > 30.0, "baseline PSNR > 30 dB (%.2f)", p);
+
+    free(src); free(dst); free(bs);
+    c2dv_encoder_free(enc); c2dv_decoder_free(dec);
+}
+
+static void test_gray(void)
+{
+    printf("test: grayscale round-trip\n");
+    uint32_t w = 192, h = 192;
+    uint8_t *src = malloc((size_t)w * h);
+    uint8_t *dst = malloc((size_t)w * h);
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++)
+            src[y * w + x] = (uint8_t)(128 + 80 * sinf(x * 0.1f) * cosf(y * 0.1f));
+
+    c2dv_encoder_config ec = {
+        .width = w, .height = h, .input_fmt = C2DV_FMT_GRAY8,
+        .profile = C2DV_PROFILE_MAIN, .quality = 80.0f,
+        .framerate_num = 60, .framerate_den = 1, .bit_depth = 8,
+    };
+    c2dv_encoder *enc = c2dv_encoder_new(&ec);
+    size_t cap = c2dv_encoder_max_size(enc);
+    uint8_t *bs = malloc(cap);
+    size_t n = c2dv_encoder_encode(enc, src, NULL, bs, cap);
+    CHECK(n > 0, "gray encode");
+
+    c2dv_decoder_config dc = { .output_fmt = C2DV_FMT_GRAY8, .bit_depth = 8 };
+    c2dv_decoder *dec = c2dv_decoder_new(&dc);
+    c2dv_decoder_decode(dec, bs, n, dst);
+    double mse = 0;
+    for (uint32_t i = 0; i < w * h; i++) {
+        double d = (double)src[i] - dst[i];
+        mse += d * d;
+    }
+    mse /= (w * h);
+    double p = mse <= 0 ? 99 : 10 * log10(255.0 * 255 / mse);
+    printf("  gray PSNR=%.2f dB\n", p);
+    CHECK(p > 30.0, "gray PSNR > 30 dB (%.2f)", p);
+
+    free(src); free(dst); free(bs);
+    c2dv_encoder_free(enc); c2dv_decoder_free(dec);
+}
+
+int main(void)
+{
+    printf("=== c2dv test suite ===\n");
+    test_intra_roundtrip();
+    test_temporal_static();
+    test_temporal_motion();
+    test_lod_decode();
+    test_rate_control();
+    test_packetize();
+    test_profiles();
+    test_gray();
+    printf("=== %d passed, %d failed ===\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}
