@@ -1792,18 +1792,24 @@ static void estimate_global_mv(const float *cur, const float *ref,
                                uint32_t tiles_x, uint32_t tiles_y,
                                int *gdx, int *gdy)
 {
-    /* Vote with a handful of interior tiles. */
+    /* Vote with a handful of interior tiles (independent searches). */
     int sum_dx = 0, sum_dy = 0, n = 0;
     uint32_t step_x = tiles_x > 4 ? tiles_x / 4 : 1;
     uint32_t step_y = tiles_y > 4 ? tiles_y / 4 : 1;
-    float cur_tile[TILE_PIX];
-    for (uint32_t ty = 0; ty < tiles_y; ty += step_y)
-        for (uint32_t tx = 0; tx < tiles_x; tx += step_x) {
-            tile_extract(cur, pw, ph, tx, ty, cur_tile);
-            int dx, dy; float sad;
-            mc_search(cur_tile, ref, pw, ph, tx, ty, 0, 0, 16, &dx, &dy, &sad);
-            sum_dx += dx; sum_dy += dy; n++;
-        }
+    uint32_t nx = (tiles_x + step_x - 1) / step_x;
+    uint32_t ny = (tiles_y + step_y - 1) / step_y;
+    uint32_t ns = nx * ny;
+#if defined(C2DV_HAVE_OPENMP)
+    #pragma omp parallel for reduction(+:sum_dx,sum_dy,n) schedule(dynamic,1)
+#endif
+    for (uint32_t s = 0; s < ns; s++) {
+        uint32_t tx = (s % nx) * step_x, ty = (s / nx) * step_y;
+        float cur_tile[TILE_PIX];
+        tile_extract(cur, pw, ph, tx, ty, cur_tile);
+        int dx, dy; float sad;
+        mc_search(cur_tile, ref, pw, ph, tx, ty, 0, 0, 16, &dx, &dy, &sad);
+        sum_dx += dx; sum_dy += dy; n++;
+    }
     *gdx = n ? (int)lroundf((float)sum_dx / n) : 0;
     *gdy = n ? (int)lroundf((float)sum_dy / n) : 0;
 }
@@ -2307,18 +2313,18 @@ static float rc_pick_qstep(c2dv_encoder *enc, const c2dv_planes *pl,
     uint32_t TX = enc->tiles_x, TY = enc->tiles_y;
     uint32_t sx = TX > 4 ? TX / 4 : 1;
     uint32_t sy = TY > 4 ? TY / 4 : 1;
-    uint32_t nsamp = 0;
-    /* Collect DWT'd sample tiles. */
-    float (*samples)[TILE_PIX] = NULL;
-    uint32_t cap = ((TX + sx - 1) / sx) * ((TY + sy - 1) / sy);
-    samples = c2dv_alloc((size_t)cap * sizeof(*samples));
-    for (uint32_t ty = 0; ty < TY; ty += sy)
-        for (uint32_t tx = 0; tx < TX; tx += sx) {
-            tile_extract(pl->plane[0], pl->width, pl->height, tx, ty,
-                         samples[nsamp]);
-            dwt97_fwd_2d(samples[nsamp], TILE_N, C2DV_N_DWT_LEVELS);
-            nsamp++;
-        }
+    uint32_t nx = (TX + sx - 1) / sx, ny = (TY + sy - 1) / sy;
+    uint32_t nsamp = nx * ny;
+    /* Collect DWT'd sample tiles (independent — parallel). */
+    float (*samples)[TILE_PIX] = c2dv_alloc((size_t)nsamp * sizeof(*samples));
+#if defined(C2DV_HAVE_OPENMP)
+    #pragma omp parallel for schedule(dynamic,1)
+#endif
+    for (uint32_t s = 0; s < nsamp; s++) {
+        uint32_t tx = (s % nx) * sx, ty = (s / nx) * sy;
+        tile_extract(pl->plane[0], pl->width, pl->height, tx, ty, samples[s]);
+        dwt97_fwd_2d(samples[s], TILE_N, C2DV_N_DWT_LEVELS);
+    }
     double scale = (double)(TX * TY) / (nsamp ? nsamp : 1);
     /* The luma-INTRA model under-predicts whole-frame size (chroma + escape +
      * INTER residuals). rc_correction is a learned multiplier (see rc_update)
